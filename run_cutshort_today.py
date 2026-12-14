@@ -38,24 +38,12 @@ def run_js(js_code, timeout=25):
 
 
 def get_failed_jobs():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE, 'r', encoding='utf-8') as f:
-                return set(json.load(f))
-        except Exception:
-            return set()
-    return set()
+    return config.load_failed(FAILED_FILE)
 
 
 def record_failed_job(u):
-    failed = get_failed_jobs()
     if u:
-        failed.add(u.rstrip('/'))
-    try:
-        with open(FAILED_FILE, 'w', encoding='utf-8') as f:
-            json.dump(list(failed), f)
-    except Exception:
-        pass
+        config.record_failed(FAILED_FILE, u.rstrip('/'))
 
 
 def get_stats():
@@ -88,22 +76,6 @@ def get_stats():
     return applied, today_cnt, total, recent_companies
 
 
-def append_csv(row):
-    url_norm = row[3].strip().rstrip('/')
-    if os.path.exists(APPLIED_CSV):
-        with open(APPLIED_CSV, 'r', encoding='utf-8', errors='ignore') as f:
-            for r in csv.reader(f):
-                if len(r) >= 6 and r[5].strip() == 'applied' and r[3].strip().rstrip('/') == url_norm:
-                    return False
-    with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-        csv.writer(f).writerow(row)
-    try:
-        shutil.copy2(APPLIED_CSV, CANONICAL_CSV)
-    except Exception:
-        pass
-    return True
-
-
 def fetch_slug_candidates(slug):
     out = []
     url = f'https://cutshort.io/jobs/{slug}'
@@ -131,8 +103,8 @@ def fetch_slug_candidates(slug):
             ok, _ = is_valid_fresher_job(title, f"{emin}-{emax} yrs", pu, "", desc, comp, sal)
             if ok:
                 out.append({'id': j.get('_id', ''), 'url': pu, 'title': title, 'company': comp, 'exp': f"{emin}-{emax} yrs", 'sal': sal})
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[Cutshort] category '{slug}' scrape failed: {type(e).__name__}: {e}")
     return out
 
 
@@ -145,9 +117,10 @@ def fetch_authenticated_feed_candidates():
     (async () => {
       try {
         const results = [];
-        for (let start = 1; start <= 300; start += 25) {
+        const MAX_PAGES = 40;
+        for (let start = 1; start <= MAX_PAGES; start += 25) {
           const batch = [];
-          for (let p = start; p < start + 25 && p <= 300; p++) {
+          for (let p = start; p < start + 25 && p <= MAX_PAGES; p++) {
             batch.push(
               fetch('https://cutshort.io/findjobs/q?page=' + p + '&minexp=0&maxexp=2', {credentials: 'include'})
                 .then(r => r.json()).catch(() => ({results: []}))
@@ -237,7 +210,7 @@ def verify_recency_http(cand):
         m_dmy = re.match(r'^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$', date_str.strip())
         if m_dmy:
             dt = datetime.strptime(f"{m_dmy.group(1)} {m_dmy.group(2)} {m_dmy.group(3)}", "%d %b %Y").date()
-            if (datetime.now().date() - dt).days > 2:
+            if (datetime.now().date() - dt).days > 1:  # a bare date 2 days back can be up to ~72h old
                 return None
             cand['date'] = date_str
             return cand
@@ -288,8 +261,7 @@ def apply_cutshort_job(cand):
             print("[CAPTCHA] Security check detected on Cutshort. Skipping.")
             return False
         if not chk.get('hasApply'):
-            print("  -> Apply to this job button not found.")
-            record_failed_job(url)
+            print("  -> Apply to this job button not found (not recorded; may be a slow load).")
             return False
         run_js(r'''(() => {
             const b = Array.from(document.querySelectorAll('button, a')).find(x => x.offsetWidth > 0 && (x.innerText || '').trim() === 'Apply to this job');
@@ -297,7 +269,7 @@ def apply_cutshort_job(cand):
         })()''')
         time.sleep(3.0)
 
-    # Check JD, CAPTCHA, already-applied status, and click Apply now
+    # Check JD, CAPTCHA and already-applied status; Apply now is clicked only after the JD filter passes
     pre_raw = run_js(r'''(() => {
         const text = (document.body.innerText || '');
         const low = text.toLowerCase();
@@ -309,17 +281,15 @@ def apply_cutshort_job(cand):
             return JSON.stringify({ status: 'ALREADY' });
         }
         const b = Array.from(document.querySelectorAll('button')).find(x => x.offsetWidth > 0 && (x.innerText || '').trim() === 'Apply now');
-        if (b) {
-            b.click();
-            return JSON.stringify({ status: 'CLICKED_APPLY_NOW', jd: text.slice(0, 4000) });
-        }
-        return JSON.stringify({ status: 'NO_BTN', jd: text.slice(0, 4000) });
+        return JSON.stringify({ status: b ? 'HAS_APPLY_NOW' : 'NO_BTN', jd: text.slice(0, 4000) });
     })()''')
     try:
         pre = json.loads(pre_raw)
         if isinstance(pre, str):
             pre = json.loads(pre)
     except Exception:
+        pre = {}
+    if not isinstance(pre, dict):
         pre = {}
 
     st = pre.get('status', 'ERR')
@@ -330,77 +300,101 @@ def apply_cutshort_job(cand):
         print("  -> Already applied previously on Cutshort.")
         record_failed_job(url)
         return False
-    if pre.get('jd'):
-        ok, reason = is_valid_fresher_job(title, cand.get('exp', ''), url, "Today", pre['jd'], company, cand.get('sal', ''))
-        if not ok:
-            print(f"  [SKIP-JD] {reason}")
-            record_failed_job(url)
-            return False
-    if st != 'CLICKED_APPLY_NOW':
-        print(f"  -> Apply now unavailable ({st}).")
+    if st == 'NO_JOBS_FOUND':
+        print("  -> Job no longer listed on Cutshort.")
         record_failed_job(url)
+        return False
+    if not pre.get('jd'):
+        print(f"  -> Job page not read ({st}); skipping without recording.")
+        return False
+    ok, reason = is_valid_fresher_job(title, cand.get('exp', ''), url, "Today", pre['jd'], company, cand.get('sal', ''))
+    if not ok:
+        print(f"  [SKIP-JD] {reason}")
+        record_failed_job(url)
+        return False
+    if st != 'HAS_APPLY_NOW':
+        print(f"  -> Apply now unavailable ({st}); not recorded.")
+        return False
+
+    clicked = run_js(r'''(() => {
+        const b = Array.from(document.querySelectorAll('button')).find(x => x.offsetWidth > 0 && (x.innerText || '').trim() === 'Apply now');
+        if (!b) return 'NO_BTN';
+        b.click();
+        return 'CLICKED';
+    })()''')
+    if clicked != 'CLICKED':
+        print(f"  -> Apply now click failed ({clicked or 'no result'}); not recorded.")
         return False
 
     time.sleep(2.5)
 
-    # Check if active conversation notice appeared instead of Send form; otherwise fill & click Send
-    send_res = run_js(r'''(() => {
-        const low = (document.body.innerText || '').toLowerCase();
-        const b = Array.from(document.querySelectorAll('button')).find(x => x.offsetWidth > 0 && (x.innerText || '').trim() === 'Send');
-        if (!b) {
-            if (low.includes('already have an active conversation') || low.includes('go to conversation')) return 'ALREADY';
-            return 'NO_SEND';
-        }
-        const C = __CANDIDATE_JSON__;
-        const tas = Array.from(document.querySelectorAll('textarea')).filter(t => t.offsetWidth > 0);
-        tas.forEach(ta => {
-            if (!ta.value) {
-                const ns = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-                const val = C.summary;
-                if (ns) ns.call(ta, val); else ta.value = val;
-                ta.dispatchEvent(new Event('input', {bubbles:true}));
-                ta.dispatchEvent(new Event('change', {bubbles:true}));
-            }
-        });
-        b.click();
-        return 'CLICKED_SEND';
-    })()'''.replace('__CANDIDATE_JSON__', json.dumps(C)))
-
-    if send_res == 'ALREADY':
-        print("  -> Already have active conversation on Cutshort.")
-        record_failed_job(url)
-        return False
-    if send_res != 'CLICKED_SEND':
-        print(f"  -> Send button not found ({send_res}).")
-        record_failed_job(url)
-        return False
-
-    time.sleep(3.5)
-
-    ver_raw = run_js(r'''(() => {
-        const t = (document.body.innerText || '').toLowerCase();
-        const hasViewConv = Array.from(document.querySelectorAll('button, a')).some(x => x.offsetWidth > 0 && ['view conversation', 'go to conversation'].includes((x.innerText || '').toLowerCase().trim()));
-        const ok = hasViewConv || t.includes('message sent') || t.includes('application sent') || t.includes('already have an active conversation');
-        return JSON.stringify({ ok });
-    })()''')
+    config.begin_submit()
     try:
-        v = json.loads(ver_raw)
-        if isinstance(v, str):
-            v = json.loads(v)
-    except Exception:
-        v = {}
+        # Check if active conversation notice appeared instead of Send form; otherwise fill & click Send
+        send_res = run_js(r'''(() => {
+            const low = (document.body.innerText || '').toLowerCase();
+            const b = Array.from(document.querySelectorAll('button')).find(x => x.offsetWidth > 0 && (x.innerText || '').trim() === 'Send');
+            if (!b) {
+                if (low.includes('already have an active conversation') || low.includes('go to conversation')) return 'ALREADY';
+                return 'NO_SEND';
+            }
+            const C = __CANDIDATE_JSON__;
+            const tas = Array.from(document.querySelectorAll('textarea')).filter(t => t.offsetWidth > 0);
+            tas.forEach(ta => {
+                if (!ta.value) {
+                    const ns = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+                    const val = C.summary;
+                    if (ns) ns.call(ta, val); else ta.value = val;
+                    ta.dispatchEvent(new Event('input', {bubbles:true}));
+                    ta.dispatchEvent(new Event('change', {bubbles:true}));
+                }
+            });
+            b.click();
+            return 'CLICKED_SEND';
+        })()'''.replace('__CANDIDATE_JSON__', json.dumps(C)))
 
-    if v.get('ok'):
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        row = [today_str, company, title, url, 98.0, "applied", "cutshort_direct_applied"]
-        if append_csv(row):
-            _, today_cnt, total, _ = get_stats()
-            print(f"  >>> SUCCESS: [{company} - {title}] LOGGED! Total: {total} / {TARGET_TOTAL} | Cutshort Today: {today_cnt} / {MAX_CUTSHORT_TODAY} <<<")
-        return True
+        if send_res == 'ALREADY':
+            print("  -> Already have active conversation on Cutshort.")
+            record_failed_job(url)
+            return False
+        if send_res != 'CLICKED_SEND':
+            print(f"  -> Send button not found ({send_res or 'no result'}); not recorded.")
+            return False
 
-    print("  -> Cutshort confirmation not detected.")
-    record_failed_job(url)
-    return False
+        time.sleep(3.5)
+
+        ver_raw = run_js(r'''(() => {
+            const t = (document.body.innerText || '').toLowerCase();
+            if (t.includes('already have an active conversation')) return JSON.stringify({ already: true });
+            const hasViewConv = Array.from(document.querySelectorAll('button, a')).some(x => x.offsetWidth > 0 && ['view conversation', 'go to conversation'].includes((x.innerText || '').toLowerCase().trim()));
+            const ok = hasViewConv || t.includes('message sent') || t.includes('application sent');
+            return JSON.stringify({ ok });
+        })()''')
+        try:
+            v = json.loads(ver_raw)
+            if isinstance(v, str):
+                v = json.loads(v)
+        except Exception:
+            v = {}
+        if not isinstance(v, dict):
+            v = {}
+
+        if v.get('already'):
+            print("  -> Cutshort says there is already an active conversation; not a new application.")
+            record_failed_job(url)
+            return False
+
+        if v.get('ok'):
+            if config.log_application(company, title, url, 98.0, "applied", "cutshort_direct_applied"):
+                _, today_cnt, total, _ = get_stats()
+                print(f"  >>> SUCCESS: [{company} - {title}] LOGGED! Total: {total} / {TARGET_TOTAL} | Cutshort Today: {today_cnt} / {MAX_CUTSHORT_TODAY} <<<")
+            return True
+
+        # Not recorded: if the message did go out, the next run sees "View conversation" and skips it
+        print("  -> Cutshort confirmation not detected.")
+        return False
+    finally:
+        config.end_submit()
 
 
 def main():

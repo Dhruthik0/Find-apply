@@ -12,10 +12,16 @@ import chrome_tab_manager
 import config
 
 APPLIED_CSV = config.APPLIED_CSV
-CANONICAL_CSV = config.CANONICAL_CSV
 TARGET_TOTAL = config.TARGET_TOTAL
 MAX_FOUNDIT_TODAY = 300
 TAB_IDX = 9
+
+STAGE_BUDGET = 70      # orchestrator stage timeout (SIGTERM) for Foundit
+MIN_START_LEFT = 45    # don't start a new candidate with less than this left
+START_TS = time.time()
+
+def time_left():
+    return STAGE_BUDGET - (time.time() - START_TS)
 
 RAW_QUERIES = [
     "software",
@@ -96,7 +102,7 @@ def get_stats():
                     applied.add(u)
                     comp_title = f"{r[1].strip().lower()}--{r[2].strip().lower()}"
                     applied.add(comp_title)
-                    if r[0].strip().startswith(today_str) and ('foundit' in u or 'foundit' in r[6].lower()):
+                    if r[0].strip().startswith(today_str) and ('foundit' in u or (len(r) > 6 and 'foundit' in r[6].lower())):
                         today_foundit += 1
                     try:
                         app_date = datetime.strptime(r[0].strip(), "%Y-%m-%d")
@@ -119,34 +125,38 @@ FAILED_FILE = '/tmp/failed_foundit_jobs.json'
 COOLDOWN_FILE = '/tmp/foundit_query_cooldown.json'
 
 def get_failed_jobs():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE, 'r') as f: return set(json.load(f))
-        except Exception: pass
-    return set()
+    return config.load_failed(FAILED_FILE)
 
 def record_failed_job(val):
-    if not val: return
-    fset = get_failed_jobs()
-    fset.add(val)
-    try:
-        with open(FAILED_FILE, 'w') as f: json.dump(list(fset), f)
-    except Exception: pass
+    config.record_failed(FAILED_FILE, val)
 
 def load_cooldowns():
-    if os.path.exists(COOLDOWN_FILE):
-        try:
-            with open(COOLDOWN_FILE, 'r') as f: return json.load(f)
-        except Exception: pass
-    return {}
+    cd = config.load_json(COOLDOWN_FILE, {})
+    return cd if isinstance(cd, dict) else {}
 
 def save_cooldowns(cd):
     try:
         with open(COOLDOWN_FILE, 'w') as f: json.dump(cd, f)
     except Exception: pass
 
+# Confirmation evidence: an "Applied" button inside the job pane (not a list card) and a
+# success toast/notification anywhere. Compared before vs after the Quick Apply click.
+PANE_JS = r"""
+const jaEvidence = (pane) => {
+    const ev = [];
+    const btns = Array.from(pane.querySelectorAll("button, a")).filter(b => b.offsetWidth > 0 && b.offsetHeight > 0);
+    if (btns.some(b => /^applied\b/i.test((b.innerText || "").trim()))) ev.push("pane:applied-button");
+    Array.from(document.querySelectorAll("[class*=toast], [class*=notification], [class*=alert], [class*=success]"))
+        .map(t => (t.innerText || "").trim().toLowerCase())
+        .forEach(t => {
+            if (t.includes("applied successfully")) ev.push("toast:applied successfully");
+            if (t.includes("you have applied")) ev.push("toast:you have applied");
+        });
+    return Array.from(new Set(ev));
+};
+"""
+
 def main():
-    start_ts = time.time()
     applied, today_foundit, total, _ = get_stats()
     print("==================================================")
     print("FOUNDIT QUICK APPLY RUNNER (Tab 9)")
@@ -164,8 +174,8 @@ def main():
     skip_start15 = set()
 
     for query_url in active_queries:
-        if time.time() - start_ts > 62:
-            print("Reached 62s soft rotation budget for Foundit; exiting cleanly.")
+        if time_left() < MIN_START_LEFT:
+            print(f"Less than {MIN_START_LEFT}s of the {STAGE_BUDGET}s Foundit stage left; exiting cleanly.")
             break
         if query_url in skip_start15:
             cooldowns[query_url] = time.time()
@@ -204,8 +214,10 @@ def main():
                 const dateLine = text.find(t => /posted|days? ago|today|yesterday|hours? ago|just now/i.test(t)) || "";
                 const expLine = text.find(t => /\d+\s*-\s*\d+\s*years?|fresher/i.test(t)) || text[2] || "";
                 const salLine = text.find(t => /₹|rs\.?|lpa|unpaid|not disclosed/i.test(t)) || "";
+                const link = w.querySelector('a[href*="/job/"]') || w.closest('a[href*="/job/"]');
                 out.push({
                     idx: idx,
+                    url: link ? link.href.split("?")[0] : "",
                     title: text[0] || "",
                     company: text[1] || "",
                     exp: expLine,
@@ -235,6 +247,9 @@ def main():
         for c in cards:
             if not isinstance(c, dict):
                 continue
+            if time_left() < MIN_START_LEFT:
+                print(f"Less than {MIN_START_LEFT}s of the {STAGE_BUDGET}s Foundit stage left; exiting cleanly.")
+                break
             applied, today_foundit, total, recent_companies = get_stats()
             if today_foundit >= MAX_FOUNDIT_TODAY or total >= TARGET_TOTAL:
                 break
@@ -247,8 +262,11 @@ def main():
             if not title or not company or title.lower().startswith("sorry") or title.lower().startswith("showing") or title.lower().startswith("select all") or "select all" in company.lower():
                 continue
 
+            job_url = (c.get('url') or '').rstrip('/')
+            if not job_url:
+                continue  # no real job link on the card; can't log a verifiable URL
             comp_title = f"{company.strip().lower()}--{title.strip().lower()}"
-            if comp_title in applied or comp_title in failed:
+            if comp_title in applied or comp_title in failed or job_url in applied or job_url in failed:
                 continue
 
             comp_clean = re.sub(r'[^a-z0-9]', '', company.lower().strip())
@@ -296,11 +314,13 @@ def main():
 
             # Verify JD in right pane for unpaid or >2 YOE
             jd_text = run_js('(() => (document.querySelector(".jdContainer, .jobDescription, [class*=jobDescription]")?.innerText || document.body.innerText || "").slice(0, 4000))()')
-            if jd_text:
-                jd_ok, jd_reason = is_valid_fresher_job(title, exp_str=exp, url="", date_str=c.get('date', ''), body_text=jd_text, company_name=company, salary_str=c.get('sal', ''))
-                if not jd_ok:
-                    print(f"  [SKIP-JD] [{company}] {title}: {jd_reason}")
-                    continue
+            if not jd_text:
+                print("  [SKIP] JD text unavailable (JS timeout); not applying unfiltered.")
+                continue
+            jd_ok, jd_reason = is_valid_fresher_job(title, exp_str=exp, url="", date_str=c.get('date', ''), body_text=jd_text, company_name=company, salary_str=c.get('sal', ''))
+            if not jd_ok:
+                print(f"  [SKIP-JD] [{company}] {title}: {jd_reason}")
+                continue
 
             # Check for captcha or robot check (ignore invisible analytics aframe)
             has_captcha = run_js('''
@@ -321,65 +341,68 @@ def main():
                 print(f"  [CAPTCHA] Robot / Captcha check detected on Foundit. Skipping immediately.")
                 continue
 
-            # Click visible Quick Apply button on right pane
-            click_res = run_js('''
+            # Click the Quick Apply button inside the job-details pane of THIS job (never a list card's button).
+            # The pane is the nearest ancestor of the JD that holds a Quick Apply button and no list card;
+            # it is marked so the verification below looks only at it.
+            click_js = PANE_JS + """
             (() => {
-                const btn = Array.from(document.querySelectorAll("button, a")).find(b => 
-                    b.offsetWidth > 0 && b.offsetHeight > 0 && (b.innerText || "").trim() === "Quick Apply"
-                );
-                if (btn) {
-                    btn.click();
-                    return "CLICKED";
-                }
-                return "NOT_FOUND";
+                document.querySelectorAll("[data-ja-pane]").forEach(e => e.removeAttribute("data-ja-pane"));
+                const cards = Array.from(document.querySelectorAll(".srpResultCard, .cardContainer, [class*='srpResultCard']"));
+                const isQA = b => b.offsetWidth > 0 && b.offsetHeight > 0 && (b.innerText || "").trim() === "Quick Apply";
+                let pane = document.querySelector(".jdContainer, .jobDescription, [class*=jobDescription]");
+                while (pane && pane !== document.body && !Array.from(pane.querySelectorAll("button, a")).some(isQA)) pane = pane.parentElement;
+                if (!pane || pane === document.body || cards.some(w => pane.contains(w))) return JSON.stringify({ status: "NO_PANE" });
+                if (!(pane.innerText || "").toLowerCase().includes(__TITLE__.toLowerCase())) return JSON.stringify({ status: "PANE_OTHER_JOB" });
+                pane.setAttribute("data-ja-pane", "1");
+                const pre = jaEvidence(pane);
+                Array.from(pane.querySelectorAll("button, a")).find(isQA).click();
+                return JSON.stringify({ status: "CLICKED", pre: pre });
             })()
-            ''')
+            """.replace("__TITLE__", json.dumps(title))
 
-            if click_res != "CLICKED":
-                print(f"  -> Quick Apply button not found or already applied.")
-                continue
-
-            time.sleep(2.0)
-            solve_chrome_tab_otp(TAB_IDX, "Foundit")
-            time.sleep(1.0)
-
-            # Verify submission
-            ver_raw = run_js('''
-            (() => {
-                const btns = Array.from(document.querySelectorAll("button, a")).filter(b => b.offsetWidth > 0 && b.offsetHeight > 0);
-                const appliedBtn = btns.find(b => (b.innerText || "").toLowerCase().includes("applied"));
-                const toast = Array.from(document.querySelectorAll("[class*=toast], [class*=notification], [class*=alert], [class*=success]")).map(t => t.innerText.trim()).filter(Boolean);
-                const isSuccess = !!appliedBtn || toast.some(t => t.toLowerCase().includes("applied successfully") || t.toLowerCase().includes("you have applied"));
-                return JSON.stringify({ isSuccess: isSuccess });
-            })()
-            ''')
+            config.begin_submit()
             try:
-                ver_dict = json.loads(ver_raw)
-            except:
-                ver_dict = {}
-
-            if ver_dict.get('isSuccess'):
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                job_url = f"https://www.foundit.in/job/{re.sub(r'[^a-zA-Z0-9]+', '-', t_lower).strip('-')}-{idx}"
-                with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-                    writer = csv.writer(f)
-                    writer.writerow([today_str, company, title, job_url, 96.0, "applied", "foundit_quick_applied"])
                 try:
-                    with open(CANONICAL_CSV, 'a', encoding='utf-8', newline='') as f:
-                        writer = csv.writer(f)
-                        writer.writerow([today_str, company, title, job_url, 96.0, "applied", "foundit_quick_applied"])
+                    click_res = json.loads(run_js(click_js))
                 except Exception:
-                    pass
-                applied, today_foundit, total, _ = get_stats()
-                added_here += 1
-                print(f"  >>> SUCCESS: [{company} - {title}] LOGGED in applied.csv! Total: {total} / {TARGET_TOTAL} | Foundit today: {today_foundit} / {MAX_FOUNDIT_TODAY} <<<")
-            else:
-                print("  -> Application confirmation not detected.")
-                record_failed_job(comp_title)
+                    click_res = {}
+
+                if click_res.get('status') != "CLICKED":
+                    print(f"  -> Quick Apply button not found in the job pane ({click_res.get('status')}).")
+                    continue
+
+                time.sleep(2.0)
+                solve_chrome_tab_otp(TAB_IDX, "Foundit")
+                time.sleep(1.0)
+
+                # Verify submission: only evidence that was not there before the click counts
+                try:
+                    ver = json.loads(run_js(PANE_JS + """
+                    (() => {
+                        const pane = document.querySelector("[data-ja-pane]");
+                        return JSON.stringify({ ev: pane ? jaEvidence(pane) : [] });
+                    })()
+                    """))
+                except Exception:
+                    ver = None
+                pre = click_res.get('pre') or []
+                new_ev = [e for e in ((ver or {}).get('ev') or []) if e not in pre]
+
+                if new_ev:
+                    config.log_application(company, title, job_url, 96.0, "applied", "foundit_quick_applied")
+                    applied, today_foundit, total, _ = get_stats()
+                    added_here += 1
+                    print(f"  >>> SUCCESS: [{company} - {title}] LOGGED in applied.csv ({', '.join(new_ev)})! Total: {total} / {TARGET_TOTAL} | Foundit today: {today_foundit} / {MAX_FOUNDIT_TODAY} <<<")
+                else:
+                    print("  -> Application confirmation not detected.")
+                    if ver is not None:
+                        record_failed_job(comp_title)
+            finally:
+                config.end_submit()
 
             time.sleep(1.0)
 
-        if added_here == 0:
+        if added_here == 0 and time_left() >= MIN_START_LEFT:  # don't cool a query whose cards weren't tried
             cooldowns[query_url] = time.time()
             save_cooldowns(cooldowns)
 

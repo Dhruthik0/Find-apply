@@ -2,6 +2,8 @@
 import re
 from datetime import datetime, timedelta, timezone
 
+import config
+
 STRICT_SENIOR_BLACKLIST = [
     'senior', 'sr', 'sr.', 'sr ', 'lead', 'principal', 'staff', 'director', 
     'manager', 'head of', 'architect', 'expert', 'mid level', 'mid-level',
@@ -9,7 +11,7 @@ STRICT_SENIOR_BLACKLIST = [
     'sde ii', 'sde iii', 'sde iv', 'sde v', 'sde-2', 'sde-3', 'sde-4', 'sde-iv',
     'l2', 'l3', 'l4', 'l5', 'level 2', 'level 3', 'level 4', 'level 5',
     'cto', 'chief', 'vp', 'vice president', 'head', 'distinguished', 
-    'fellow', 'owner', 'engineer ii', 'engineer iii', 'engineer iv', 'engineer 2', 
+    'fellow', 'engineer ii', 'engineer iii', 'engineer iv', 'engineer 2', 
     'engineer 3', 'engineer 4', 'developer ii', 'developer iii', 'developer iv', 'phd', 'doctorate', 'postdoc'
 ]
 
@@ -18,7 +20,7 @@ DOMAIN_BLACKLIST = [
     'customer success', 'customer support', 'support engineer', 'support', 'help desk', 'helpdesk', 'service desk', 'customer care', 'call center',
     'recruiter', 'recruiting', 'sourcer', 'hr', 'talent acquisition', 'talent',
     'human resources', 'marketing', 'market research', 'branding', 'pr', 'public relations',
-    'mechanical', 'civil', 'manufacturing', 'industrial', 'product manager', 'technical support',
+    'mechanical', 'civil', 'manufacturing', 'industrial', 'product manager', 'product owner', 'technical support',
     'technician', 'field executive', 'back office', 'cad', 'autocad', 'cam', 'telecom',
     'non voice', 'voice process', 'bpo', 'telecaller', 'taxation', 'accountant', 'rcm', 'revenue cycle', 'denials', 'medical billing',
     'auditor', 'audit', 'buyer', 'residential', 'finance', 'accounting', 'tally', 'data entry',
@@ -79,6 +81,77 @@ BIG_FAMOUS_COMPANIES_BLACKLIST = [
     'ongc', 'oil and natural gas', 'iocl', 'hpcl', 'bpcl', 'gail', 'bhel', 'ntpc', 'sail'
 ]
 
+def _has_term(text, term):
+    """Whole-term match that also works for terms like 'c++', '.net', 'l&t', 'node.js'."""
+    return re.search(r'(?<![a-z0-9])' + re.escape(term) + r'(?![a-z0-9])', text) is not None
+
+
+# Tech terms recognised in job text, as canonical -> aliases. Used to measure how much of what a job
+# asks for is in your skills list (automation.skills uses the canonical names).
+TECH_TERMS = {
+    'python': [], 'java': [], 'javascript': ['js'], 'typescript': ['ts'], 'kotlin': [], 'swift': [],
+    'c++': ['cpp'], 'c#': [], '.net': ['dotnet', 'asp.net'], 'golang': ['go lang'], 'rust': [], 'ruby': [],
+    'rails': ['ruby on rails'], 'php': [], 'laravel': [], 'scala': [], 'dart': [], 'sql': [],
+    'react': ['react.js', 'reactjs'], 'react native': [], 'angular': ['angularjs'], 'vue': ['vue.js', 'vuejs'],
+    'next.js': ['nextjs'], 'svelte': [], 'redux': [], 'html': ['html5'], 'css': ['css3'], 'tailwind': [],
+    'node': ['node.js', 'nodejs'], 'express': ['express.js', 'expressjs'], 'nestjs': ['nest.js'],
+    'django': [], 'flask': [], 'fastapi': [], 'spring': ['spring boot', 'springboot'], 'graphql': [],
+    'socket.io': ['websocket', 'websockets'], 'webrtc': [], 'microservices': [],
+    'android': [], 'ios': [], 'flutter': [],
+    'postgresql': ['postgres'], 'mysql': [], 'mongodb': ['mongo'], 'redis': [], 'elasticsearch': [],
+    'dynamodb': [], 'oracle': [], 'kafka': [], 'rabbitmq': [], 'bullmq': [],
+    'docker': [], 'kubernetes': ['k8s'], 'terraform': [], 'ansible': [], 'jenkins': [], 'ci/cd': ['gitlab ci', 'github actions'],
+    'aws': [], 'azure': [], 'gcp': ['google cloud'], 'linux': [], 'bash': ['shell scripting'], 'git': [],
+    'jest': [], 'playwright': [], 'selenium': [], 'cypress': [], 'appium': [],
+    'machine learning': ['ml'], 'deep learning': [], 'pytorch': [], 'tensorflow': [], 'scikit-learn': ['sklearn'],
+    'pandas': [], 'numpy': [], 'llm': ['llms', 'large language model', 'genai', 'generative ai'], 'langchain': [],
+    'rag': [], 'nlp': [], 'computer vision': ['opencv'], 'spark': ['pyspark'], 'hadoop': [], 'airflow': [],
+    'snowflake': [], 'tableau': [], 'power bi': [], 'whisper': [],
+    'penetration testing': ['pentesting', 'vapt'], 'owasp': [], 'burp suite': [], 'nmap': [], 'wireshark': [],
+    'metasploit': [], 'siem': ['splunk'], 'oauth': ['oauth2', 'oauth 2.0'], 'jwt': [],
+    'salesforce': [], 'sap': [], 'embedded': ['firmware', 'rtos'], 'verilog': ['vlsi'], 'unity': [], 'solidity': [],
+}
+
+
+def match_score(title="", body_text=""):
+    """(score 0-100, matched, missing): share of the tech terms a job mentions that are in your skills.
+    Returns (None, [], []) when automation.skills is empty (matching disabled)."""
+    skills = {s.lower() for s in config.AUTOMATION.get("skills") or []}
+    if not skills:
+        return None, [], []
+    text = f"{title} {body_text}".lower()
+    mentioned = [c for c, aliases in TECH_TERMS.items() if any(_has_term(text, t) for t in [c] + aliases)]
+    have = [c for c in mentioned if c in skills]
+    missing = [c for c in mentioned if c not in skills]
+    if not mentioned:
+        return 50, [], []
+    score = 100 * len(have) / len(mentioned)
+    t = (title or "").lower()
+    if any(_has_term(t, c) or any(_has_term(t, a) for a in TECH_TERMS[c]) for c in have):
+        score += 15  # the title itself names one of your skills
+    return min(100, round(score)), have, missing
+
+
+FOREIGN_PLACES = [
+    'united states', 'usa', 'us', 'u.s.', 'canada', 'united kingdom', 'uk', 'london', 'europe', 'emea', 'germany',
+    'france', 'netherlands', 'ireland', 'spain', 'poland', 'portugal', 'australia', 'new zealand', 'japan',
+    'singapore', 'philippines', 'indonesia', 'vietnam', 'malaysia', 'korea', 'china', 'hong kong', 'taiwan',
+    'uae', 'dubai', 'israel', 'brazil', 'mexico', 'latam', 'americas', 'san francisco', 'new york', 'seattle',
+]
+
+
+def is_allowed_location(location="", title=""):
+    """True if the job location mentions one of automation.allowed_locations, and neither the location
+    nor the title limits it to foreign countries (e.g. "Remote, APAC" + "(Australia/Japan)")."""
+    loc = (location or "").lower()
+    allowed = config.AUTOMATION.get("allowed_locations") or []
+    if not any(_has_term(loc, a) for a in allowed):
+        return False
+    both = f"{loc} {(title or '').lower()}"
+    india = any(_has_term(both, a) for a in allowed if a not in ('apac', 'asia', 'anywhere', 'worldwide', 'global'))
+    return india or not any(_has_term(both, f) for f in FOREIGN_PLACES)
+
+
 UNPAID_TITLE_KEYWORDS = ['unpaid', 'un-paid', 'volunteer', 'voluntary', 'no stipend', 'zero stipend', '0 stipend']
 
 UNPAID_BODY_KEYWORDS = [
@@ -118,7 +191,7 @@ def is_unpaid_or_low_salary(title="", salary_str="", body_text=""):
 
     b_text = (body_text or "").lower()
     for kw in UNPAID_BODY_KEYWORDS:
-        if kw in b_text:
+        if re.search(r'(?<![\w₹])' + re.escape(kw) + r'(?!\w)', b_text):
             return True, f"Unpaid body keyword matched: '{kw}'"
     # Check isolated 'unpaid' in body when referring to role/internship/compensation
     if re.search(r'\b(?:this|position|role|internship|opportunity|stipend|compensation|job)\b[^.\n]{0,40}\bunpaid\b', b_text):
@@ -134,10 +207,9 @@ def is_big_famous_company(company_name=""):
     if not company_name:
         return False, "No company name provided"
     comp_clean = company_name.lower().strip()
-    comp_alnum = re.sub(r'[^a-z0-9\s]', ' ', comp_clean)
     for mnc in BIG_FAMOUS_COMPANIES_BLACKLIST:
         if len(mnc) <= 4 or ' ' not in mnc and len(mnc) <= 5:
-            if re.search(r'\b' + re.escape(mnc) + r'\b', comp_alnum):
+            if _has_term(comp_clean, mnc):
                 return True, f"Big famous company matched: '{mnc}' (chances are slim, skipped)"
         else:
             if mnc in comp_clean:
@@ -168,8 +240,8 @@ def is_posted_within_48_hours(date_str):
     if m_iso:
         iso_raw = m_iso.group(1).replace(' ', 'T').replace('z', '+00:00')
         try:
-            if 't' in iso_raw:
-                dt = datetime.fromisoformat(iso_raw)
+            if 't' in iso_raw.lower():
+                dt = datetime.fromisoformat(iso_raw.upper())
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
                 now_utc = datetime.now(timezone.utc)
@@ -223,11 +295,11 @@ def is_posted_within_48_hours(date_str):
 def is_valid_experience(title, exp_str="", url="", body_text=""):
     """
     Validates that:
-    1. Bottom limit is strictly ZERO (0-1, 0-2 YOE or fresher/intern/entry level).
-    2. Upper limit does NOT exceed 2 years (strictly 0-2 YOE aligned with ~1 yr experience profile).
-    3. No senior/lead/intermediate keywords or incompatible graduation-batch restriction.
+    1. Minimum required experience is at most automation.max_min_years (default 1).
+    2. No senior/lead/intermediate keywords or incompatible graduation-batch restriction.
     """
     title_lower = (title or "").lower()
+    max_min = int(config.AUTOMATION.get("max_min_years", 1))
 
     # 1. Reject any senior / mid-level title keywords
     for sb in STRICT_SENIOR_BLACKLIST:
@@ -235,15 +307,16 @@ def is_valid_experience(title, exp_str="", url="", body_text=""):
             return False, f"Senior title keyword matched: '{sb}'"
 
     # Reject explicit non-candidate-year passout restrictions (defaults to 2026 batch)
-    import config
     grad_year = str(config.CANDIDATE.get("graduation_year", "2026")).strip()
-    grad_digit = grad_year[-1] if len(grad_year) == 4 and grad_year.isdigit() else "6"
-    other_digits = "".join(d for d in "0123456789" if d != grad_digit)
+    gy = int(grad_year) if grad_year.isdigit() and len(grad_year) == 4 else 2026
+    others = "|".join(str(y) for y in range(gy - 4, gy + 4) if y != gy)
+    later = "|".join(str(y) for y in range(gy + 1, gy + 4))
+    later2 = "|".join(str(y)[2:] for y in range(gy + 1, gy + 4))
     combined_title_exp = f"{title} {exp_str}".lower()
-    if re.search(rf'\bonly\s*(?:202[{other_digits}])\s*(?:pass\s*out|batch|grad)', combined_title_exp) or \
-       re.search(rf'(?:202[{other_digits}])\s*(?:pass\s*out|batch)\s*only', combined_title_exp) or \
-       re.search(r'\b(?:summer|spring|fall|winter)\s*202[789]\b|\b202[789]\s*[–-]?\s*(?:summer\s*)?(?:intern|internship|co-op)\b', combined_title_exp) or \
-       re.search(r"\b(?:new\s*grad(?:uate)?|class\s*of|batch)\s*(?:'|’|20)?2[789]\b|(?:^|[\s(])(?:'|’)\s*2[789]\b", combined_title_exp):
+    if re.search(rf'\bonly\s*(?:{others})\s*(?:pass\s*out|batch|grad)', combined_title_exp) or \
+       re.search(rf'(?:{others})\s*(?:pass\s*out|batch)\s*only', combined_title_exp) or \
+       re.search(rf'\b(?:summer|spring|fall|winter)\s*(?:{later})\b|\b(?:{later})\s*[–-]?\s*(?:summer\s*)?(?:intern|internship|co-op)\b', combined_title_exp) or \
+       re.search(rf"\b(?:new\s*grad(?:uate)?|class\s*of|batch)\s*(?:'|’|20)?(?:{later2})\b|(?:^|[\s(])(?:'|’)\s*(?:{later2})\b", combined_title_exp):
         return False, f"Restricted to non-{grad_year} graduation batch"
 
     # 2. Extract ranges from text and exp_str
@@ -283,45 +356,51 @@ def is_valid_experience(title, exp_str="", url="", body_text=""):
 
     if ranges_found:
         for start, end in ranges_found:
-            # Rule 1: Bottom limit MUST be zero
-            if start > 0:
-                return False, f"Bottom limit is not zero: requires {start}-{end} YOE"
-            # Rule 2: Upper limit MUST be <= 2 (aligned with 0-2 YOE constraint)
-            if end > 2:
-                return False, f"Upper limit exceeds 2 years: {start}-{end} YOE"
-        return True, f"Valid Fresher Range (0-{max(r[1] for r in ranges_found)} YOE)"
+            if start > max_min:
+                return False, f"Minimum experience too high: requires {start}-{end} YOE (max min {max_min})"
+        return True, f"Valid entry-level range ({', '.join(f'{a}-{b}' for a, b in sorted(set(ranges_found)))} YOE)"
 
-    # 3. Check for plus patterns like '1+ years', '2+ years', '3+ years', '5+ years'
+    # 3. Plus patterns like '1+ years', '3+ years'
     combined = f"{clean_text} {url}".lower()
-    m_plus = re.search(r'\b([1-9]\d*)\s*\+\s*years?', combined)
-    if m_plus:
-        return False, f"Plus pattern requires minimum {m_plus.group(1)} YOE (bottom not zero)"
+    for m_plus in re.finditer(r'\b(\d+)\s*\+\s*(?:years?|yrs?)', combined):
+        if int(m_plus.group(1)) > max_min:
+            return False, f"Plus pattern requires minimum {m_plus.group(1)} YOE"
 
-    # 4. Check standalone single numbers before years (e.g. '2 years', '3 yrs')
-    singles = re.findall(r'\b(\d+)\s*(?:year|yr)', combined)
-    for s in singles:
-        val = int(s)
-        if val > 0:
-            return False, f"Requires {val} years (bottom not zero)"
+    # 4. Standalone 'N years' -- only in title/exp field/url; in a JD body it is usually not a requirement
+    #    ("4 year degree", "grew 3x in 2 years"). Body requirements are checked in step 5.
+    short = f"{title} {exp_str} {url}".lower()
+    for s in re.findall(r'\b(\d+)\s*(?:years?|yrs?)\b', short):
+        if int(s) > max_min:
+            return False, f"Requires {s} years"
 
-    # 5. Check body text for required experience section
+    # 5. Body text: 'N years of experience' or a requirements line naming N years
     if body_text:
-        body_snippet = body_text[:3000].lower()
-        if re.search(r'(?:requirements|qualifications|experience required|minimum experience)[^.\n]{1,120}\b[1-9]\d*\+?\s*(?:year|yr)', body_snippet):
-            return False, "Body text requires 1+ years experience (bottom not zero)"
+        body_snippet = body_text[:5000].lower()
+        for m in re.finditer(r'\b(\d+)\s*(?:years?|yrs?)\s*(?:of\s*)?(?:[\w-]+\s*){0,4}?(?:experience|exp\b)', body_snippet):
+            if int(m.group(1)) > max_min:
+                return False, f"Body requires {m.group(1)} years experience"
+        m = re.search(r'(?:requirements|qualifications|experience required|minimum experience)[^.\n]{1,120}?\b(\d+)\+?\s*(?:years?|yrs?)\b(?!\s*(?:degree|course|program))', body_snippet)
+        if m and int(m.group(1)) > max_min:
+            return False, f"Body requires {m.group(1)} years experience"
 
     return True, "Valid Fresher / Entry Level Role"
 
-def is_valid_fresher_job(title, exp_str="", url="", date_str="", body_text="", company_name="", salary_str=""):
+def is_valid_fresher_job(title, exp_str="", url="", date_str="", body_text="", company_name="", salary_str="", location=None):
     """
     Combined validation:
-    1. Tech allowlist & domain blacklist
-    2. Experience (bottom=0, upper<=3)
-    3. Recency (posted <= 48 hours)
-    4. Not a big famous company (exclude giants where chances are slim)
-    5. Not an unpaid job (exclude unpaid roles/internships)
+    1. Tech allowlist & domain blacklist, minus stacks in automation.skip_stacks
+    2. Not a big famous company
+    3. Not unpaid
+    4. Minimum experience <= automation.max_min_years
+    5. Recency (posted <= 48 hours)
+    6. Location (only when `location` is passed) in automation.allowed_locations
+    7. Resume match score >= automation.min_match_score (only when body_text is given)
     """
     t_lower = (title or "").lower()
+
+    for st in config.AUTOMATION.get("skip_stacks") or []:
+        if _has_term(t_lower, st.lower()):
+            return False, f"Stack you skip: {st}"
 
     # 1. Reject non-tech domains
     t_clean = t_lower.replace("recruiter recently active", "").replace("recruiter active", "")
@@ -359,7 +438,20 @@ def is_valid_fresher_job(title, exp_str="", url="", date_str="", body_text="", c
         if not rec_ok:
             return False, rec_reason
 
-    return True, f"Valid Tech Fresher Job (Company: {company_name or 'OK'}, Exp: {exp_reason}, Recency: {date_str or '<=48h query'})"
+    # 7. Location
+    if location is not None and not is_allowed_location(location, title):
+        return False, f"Location not allowed: '{location}'"
+
+    # 8. Resume match (needs the JD text; card-level checks without a body skip this)
+    score_note = ""
+    if body_text:
+        score, have, missing = match_score(title, body_text)
+        if score is not None:
+            if score < int(config.AUTOMATION.get("min_match_score", 35)):
+                return False, f"Low resume match {score} (have {have}, missing {missing})"
+            score_note = f", Match: {score}"
+
+    return True, f"Valid Tech Fresher Job (Company: {company_name or 'OK'}, Exp: {exp_reason}, Recency: {date_str or '<=48h query'}{score_note})"
 
 if __name__ == '__main__':
     tests = [

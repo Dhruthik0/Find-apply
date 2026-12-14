@@ -18,9 +18,23 @@ INITIAL_URLS = [
     "about:blank"                            # Tab 10: Spare
 ]
 
-def check_window_valid(wid):
+def _osa_str(s):
+    """Quote a Python string as an AppleScript string literal."""
+    return '"' + str(s).replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _chrome_pid():
+    try:
+        out = subprocess.run(['pgrep', '-x', 'Google Chrome'], capture_output=True, text=True, timeout=5).stdout.split()
+        return out[0] if out else ""
+    except Exception:
+        return ""
+
+
+def check_window(wid):
+    """'VALID', 'TOO_FEW_TABS', 'NOT_FOUND', or 'UNKNOWN' (osascript slow/failed: don't recreate)."""
     if not wid:
-        return False
+        return "NOT_FOUND"
     ascript = f'''
     tell application "Google Chrome"
         try
@@ -37,13 +51,26 @@ def check_window_valid(wid):
     end tell
     '''
     try:
-        res = subprocess.run(['osascript', '-e', ascript], capture_output=True, text=True, timeout=5)
-        return res.stdout.strip() == "VALID"
+        res = subprocess.run(['osascript', '-e', ascript], capture_output=True, text=True, timeout=10)
+        out = res.stdout.strip()
+        return out if out in ("VALID", "TOO_FEW_TABS", "NOT_FOUND") else "UNKNOWN"
     except Exception:
-        return False
+        return "UNKNOWN"
+
+
+def _top_up_tabs(wid):
+    ascript = f'''
+    tell application "Google Chrome"
+        repeat while (count of tabs of window id {wid}) < 10
+            make new tab at end of tabs of window id {wid} with properties {{URL:"about:blank"}}
+        end repeat
+    end tell
+    '''
+    subprocess.run(['osascript', '-e', ascript], capture_output=True, text=True, timeout=15)
+
 
 def create_job_window():
-    urls_str = "{" + ", ".join([f'"{u}"' for u in INITIAL_URLS]) + "}"
+    urls_str = "{" + ", ".join(_osa_str(u) for u in INITIAL_URLS) + "}"
     ascript = f'''
     tell application "Google Chrome"
         set jobWin to make new window
@@ -58,10 +85,9 @@ def create_job_window():
     '''
     try:
         res = subprocess.run(['osascript', '-e', ascript], capture_output=True, text=True, timeout=15)
-        wid_str = res.stdout.strip()
-        wid = int(wid_str)
+        wid = int(res.stdout.strip())
         with open(WINDOW_ID_FILE, 'w') as f:
-            f.write(str(wid))
+            f.write(f"{wid} {_chrome_pid()}")
         print(f"[ChromeManager] Created dedicated Job Automation Window ID: {wid}")
         time.sleep(2)
         return wid
@@ -69,22 +95,37 @@ def create_job_window():
         print(f"[ChromeManager] Error creating job window: {e}")
         return None
 
+
+_WID = None  # cached for this process: avoids an extra osascript round-trip on every call
+
+
 def get_job_window_id():
-    wid = None
-    if os.path.exists(WINDOW_ID_FILE):
-        try:
-            with open(WINDOW_ID_FILE, 'r') as f:
-                content = f.read().strip()
-                if content.isdigit():
-                    wid = int(content)
-        except Exception:
-            wid = None
+    global _WID
+    if _WID:
+        return _WID
+    wid, saved_pid = None, ""
+    try:
+        with open(WINDOW_ID_FILE, 'r') as f:
+            parts = f.read().split()
+        if parts and parts[0].isdigit():
+            wid = int(parts[0])
+            saved_pid = parts[1] if len(parts) > 1 else ""
+    except Exception:
+        pass
 
-    if wid and check_window_valid(wid):
+    # Window ids restart when Chrome restarts, so an old id could point at one of your own windows.
+    if wid and saved_pid and saved_pid != _chrome_pid():
+        wid = None
+    state = check_window(wid) if wid else "NOT_FOUND"
+    if state == "TOO_FEW_TABS":
+        _top_up_tabs(wid)
+        state = "VALID"
+    if state in ("VALID", "UNKNOWN"):
+        _WID = wid
         return wid
+    _WID = create_job_window()
+    return _WID
 
-    # Otherwise create fresh window
-    return create_job_window()
 
 def run_tab_js(tab_idx, js_code, timeout=30):
     wid = get_job_window_id()
@@ -131,7 +172,7 @@ def set_tab_url(tab_idx, url, timeout=15):
     ascript = f'''
     tell application "Google Chrome"
         tell tab {tab_idx} of window id {wid}
-            set URL to "{url}"
+            set URL to {_osa_str(url)}
         end tell
     end tell
     '''
@@ -149,16 +190,14 @@ def get_tab_info(tab_idx):
     ascript = f'''
     tell application "Google Chrome"
         tell tab {tab_idx} of window id {wid}
-            return {{title, URL}}
+            return (URL as text) & linefeed & (title as text)
         end tell
     end tell
     '''
     try:
         res = subprocess.run(['osascript', '-e', ascript], capture_output=True, text=True, timeout=5)
-        parts = [p.strip() for p in res.stdout.strip().split(", ")]
-        if len(parts) >= 2:
-            return (parts[0], parts[1])
-        return (res.stdout.strip(), "")
+        url, _, title = res.stdout.rstrip("\n").partition("\n")
+        return (title.strip(), url.strip())
     except Exception:
         return ("", "")
 

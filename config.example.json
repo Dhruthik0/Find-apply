@@ -45,11 +45,76 @@
     "resume_filename": "resume.pdf",
     "resume_upload_name": "Candidate_Resume.pdf",
     "cover_letter_upload_name": "Candidate_Cover_Letter.pdf",
-    "transcript_upload_name": "Candidate_Transcript.pdf"
+    "transcript_upload_name": "Candidate_Transcript.pdf",
+    "gender": "",
+    "current_ctc_monthly_inr": "0",
+    "percentage_12": "",
+    "percentage_10": "",
+    "work_authorized_countries": [
+      "india"
+    ],
+    "willing_to_relocate": true,
+    "how_heard": "Company careers page",
+    "fallback_text": "Yes. I am comfortable with this and keen to contribute; happy to discuss details in an interview.",
+    "prefer_cgpa": false,
+    "race": [],
+    "religion": "",
+    "nationality": ""
   },
   "automation": {
     "target_total": 3000,
-    "gmail_cli": ["gmail"],
-    "preferred_cities": ["bengaluru", "bangalore", "remote", "hybrid"]
+    "gmail_cli": [
+      "gmail"
+    ],
+    "max_min_years": 1,
+    "min_match_score": 35,
+    "skills": [
+      "python",
+      "javascript",
+      "typescript",
+      "react",
+      "node",
+      "sql",
+      "git",
+      "docker"
+    ],
+    "skip_stacks": [
+      ".net",
+      "flutter",
+      "sap",
+      "embedded"
+    ],
+    "resume_tracks": {
+      "ai_engineering": {
+        "file": "resumes/resume_ai.pdf",
+        "keywords": [
+          "ai",
+          "ml",
+          "machine learning",
+          "llm",
+          "data"
+        ]
+      },
+      "software_engineering": {
+        "file": "resumes/resume_swe.pdf",
+        "keywords": [
+          "software",
+          "backend",
+          "frontend",
+          "full stack",
+          "developer",
+          "engineer"
+        ]
+      },
+      "general": {
+        "file": "resume.pdf"
+      }
+    },
+    "daily_caps": {
+      "linkedin": 20
+    },
+    "default_daily_cap": 20,
+    "failed_ttl_hours": 72,
+    "extra_applied_logs": []
   }
 }

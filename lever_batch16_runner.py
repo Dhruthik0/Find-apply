@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from experience_filter import is_valid_fresher_job, is_big_famous_company
 import chrome_tab_manager
 import config
+import form_answers
 
 RESUME_PATH = config.RESUME_PATH
 APPLIED_CSV = config.APPLIED_CSV
@@ -24,32 +25,25 @@ TAB_IDX = 8
 GENERIC_COMPANIES = {'confidential', 'companynameconfidential', 'techstartup', 'companyname', 'clientof', 'hiringfor'}
 C = config.CANDIDATE
 
-PDF_B64 = ""
-if os.path.exists(RESUME_PATH):
-    with open(RESUME_PATH, 'rb') as f:
-        PDF_B64 = base64.b64encode(f.read()).decode('utf-8')
-else:
-    print(f"[Lever] Warning: resume not found at {RESUME_PATH}")
+SOURCE = 'lever_direct_applied'
+SUCCESS_PHRASES = ['thank you for applying', 'your application has been submitted', 'we have received your application',
+                   'application received']
 
-def load_failed():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE) as f:
-                return set(json.load(f))
-        except Exception:
-            pass
-    return set()
+# --- Fill/verify helpers (same block in each ATS runner) -----------------------------------
+# __JA.answer (form_answers) answers every question from config facts. The helpers below use only
+# var/function so the snippet can be injected into the same page repeatedly.
+from form_answers import JA_JS, resume_b64, any_resume_exists, parse_json, step, confirmed
 
-FAILED_JOBS = load_failed()
+PHRASES_JS = r'''(() => { const t = ((document.body.innerText || '') + ' ' + document.title).toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' '); return __P__.filter(p => t.includes(p)); })()'''.replace('__P__', json.dumps(SUCCESS_PHRASES))
+
+# -------------------------------------------------------------------------------------------
+
+
+FAILED_JOBS = config.load_failed(FAILED_FILE)
 
 def record_failed(val):
-    if val:
-        FAILED_JOBS.add(val)
-        try:
-            with open(FAILED_FILE, 'w') as f:
-                json.dump(list(FAILED_JOBS), f)
-        except Exception:
-            pass
+    config.record_failed(FAILED_FILE, val)
+
 
 def run_chrome_js(js, timeout=25):
     return chrome_tab_manager.run_tab_js(TAB_IDX, js, timeout=timeout)
@@ -65,7 +59,7 @@ def get_stats():
         return set(), 0, 0, set()
     today_str = datetime.now().strftime("%Y-%m-%d")
     cutoff_date = datetime.now() - timedelta(days=7)
-    with open(APPLIED_CSV, 'r', encoding='utf-8') as f:
+    with open(APPLIED_CSV, 'r', encoding='utf-8', errors='ignore') as f:
         rows = [r for r in csv.reader(f) if len(r) >= 6 and r[5].strip() == 'applied']
     total_applied = len(rows)
     today_lever = sum(1 for r in rows if r[0].strip().startswith(today_str) and ('lever.co' in r[3] or 'lever' in (r[6] if len(r) > 6 else '').lower()))
@@ -99,10 +93,18 @@ def process_job(job):
         apply_url = clean_url + '/apply'
     else:
         apply_url = clean_url
-    hosted_url = clean_url.replace('/apply', '')
+    hosted_url = re.sub(r'/apply/?$', '', clean_url)
 
     m_uuid = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', clean_url, re.IGNORECASE)
     job_id = m_uuid.group(1)[:8] if m_uuid else str(int(time.time()))
+
+    score = job.get('score')
+    score = '95.0' if score in ('', None) else score
+    guessed = []
+    pdf_b64 = resume_b64(title)
+    if not pdf_b64:
+        print(f"[SKIP] Resume for '{title}' is missing or empty: {config.resume_for(title)[1]}")
+        return False
 
     print(f"\n==========================================")
     print(f"[{datetime.now().strftime('%H:%M:%S')}] Navigating to [{company}] {title}...")
@@ -124,10 +126,10 @@ def process_job(job):
         });
     })()
     ''')
-    try:
-        pstate = json.loads(chk)
-    except:
-        pstate = {}
+    pstate = parse_json(chk)
+    if not pstate:
+        print("Page check timed out (transient). Skipping for now.")
+        return False
 
     if pstate.get('alreadyApplied'):
         print(f"Job already applied previously on Lever. Skipping.")
@@ -178,7 +180,7 @@ def process_job(job):
         const fileInp = document.querySelector("input[type='file'][name='resume']") || document.querySelector("input[type='file']");
         if (fileInp) {{
             try {{
-                const byteCharacters = atob("{PDF_B64}");
+                const byteCharacters = atob("{pdf_b64}");
                 const byteNumbers = new Array(byteCharacters.length);
                 for (let i = 0; i < byteCharacters.length; i++) {{
                     byteNumbers[i] = byteCharacters.charCodeAt(i);
@@ -196,65 +198,41 @@ def process_job(job):
             }}
         }}
 
-        // Custom questions
+        // Custom questions: answered from config facts via __JA (never overwrite a filled field)
         document.querySelectorAll(".application-question, .custom-question").forEach(q => {{
-            const label = (q.innerText || "").toLowerCase();
-            const inputs = Array.from(q.querySelectorAll("input[type='text'], textarea"));
-            inputs.forEach(inp => {{
-                if (label.includes("current ctc") || label.includes("current salary")) setVal(inp, "0 (Fresher)");
-                else if (label.includes("expected ctc") || label.includes("expected salary") || label.includes("compensation")) setVal(inp, {json.dumps(C['expected_ctc_display'])});
-                else if (label.includes("notice period") || label.includes("notice")) setVal(inp, {json.dumps(C['notice_period_text'])});
-                else if (label.includes("work from office") || label.includes("location") || label.includes("comfortable")) setVal(inp, "Yes, comfortable with working in " + {json.dumps(C['city'])} + ".");
-                else if (inp.tagName.toLowerCase() === "textarea") {{
-                    setVal(inp, {json.dumps(C['summary'])});
-                }} else if (!inp.value || inp.value === "") {{
-                    setVal(inp, "Yes");
-                }}
+            const label = (q.querySelector(".application-label, label")?.innerText || q.innerText || "").trim();
+            q.querySelectorAll("input[type='text'], input[type='number'], input[type='url'], input:not([type]), textarea").forEach(inp => {{
+                if (inp.value && inp.value.trim()) return;
+                const a = __ans(label, [], inp.type === "number" ? "number" : "", __req(inp, label));
+                if (a !== null) setVal(inp, a);
             }});
         }});
 
-        // Agree to checkboxes
-        document.querySelectorAll("input[type='checkbox']").forEach(cb => {{
-            if (!cb.checked) {{
-                cb.checked = true;
-                cb.dispatchEvent(new Event("change", {{ bubbles: true }}));
-                cb.click();
-            }}
-        }});
+        function questionOf(el) {{
+            const q = el.closest(".application-question, .custom-question, fieldset");
+            return q ? (q.querySelector(".application-label, legend")?.innerText || q.innerText || "").trim() : __lbl(el);
+        }}
 
-        // Handle radio groups (including required sponsorship/authorization questions)
-        const rNames = new Set();
-        document.querySelectorAll("input[type='radio']").forEach(r => {{ if (r.name) rNames.add(r.name); }});
-        rNames.forEach(name => {{
-            const grp = Array.from(document.querySelectorAll(`input[type='radio'][name="${{CSS.escape(name)}}"]`));
-            if (!grp.some(r => r.checked)) {{
-                const qText = (grp[0].closest(".application-question, li, div")?.innerText || "").toLowerCase();
-                let pick = null;
-                if (qText.includes("sponsor") || qText.includes("visa") || qText.includes("require") && qText.includes("work permit")) {{
-                    pick = grp.find(r => /^no\b/i.test((r.closest("label")?.innerText || r.value || "").trim()));
-                }} else if (qText.includes("gender") || qText.includes("race") || qText.includes("ethnicity") || qText.includes("veteran") || qText.includes("neurodiverse")) {{
-                    pick = grp.find(r => /decline|prefer not|rather not|man|male|asian/i.test((r.closest("label")?.innerText || r.value || "").trim()));
-                }} else {{
-                    pick = grp.find(r => /^yes\b/i.test((r.closest("label")?.innerText || r.value || "").trim()));
-                }}
-                (pick || grp[0]).click();
-            }}
-        }});
+        // Checkboxes: grouped by name; tick only what __JA answers (click() alone toggles it on)
+        __groups("input[type='checkbox']").forEach(list => __checks(list, questionOf(list[0])));
 
-        // Handle native <select> dropdowns
+        // Radio groups (sponsorship/authorization/EEO): pick the radio whose own label is the answer
+        __groups("input[type='radio']").forEach(grp => __radio(grp, questionOf(grp[0])));
+
+        // Native <select> dropdowns (incl. EEO: decline when offered)
         document.querySelectorAll("select").forEach(sel => {{
-            if ((!sel.value || sel.selectedIndex <= 0) && sel.options.length > 1) {{
-                const opts = Array.from(sel.options);
-                const pref = opts.find(o => /decline|prefer not|yes|india|male/i.test(o.text)) || opts[1];
-                sel.value = pref.value;
-                sel.dispatchEvent(new Event("change", {{ bubbles: true }}));
-            }}
+            __select(sel, __lbl(sel) || questionOf(sel) || sel.name || "");
         }});
 
-        return "FILLED";
+        return __result("FILLED");
     }})()
     '''
-    run_chrome_js(fill_js)
+    q = step(run_chrome_js(JA_JS + fill_js), guessed)
+    if q:
+        print(f"[NEEDS-ANSWER] No truthful answer for required question: {q}")
+        config.log_application(company, title, hosted_url or clean_url, score, "needs_answer", SOURCE, note=q)
+        record_failed(clean_url)
+        return False
     time.sleep(1.5)
 
     # Select Lever's autocomplete location option so hidden #selected-location is populated
@@ -276,19 +254,32 @@ def process_job(job):
     ''')
     time.sleep(0.8)
 
+    # Protected window: a SIGTERM waits until the result row is written
+    config.begin_submit()
+    try:
+        return submit_and_log(company, title, clean_url, hosted_url, score, guessed)
+    finally:
+        config.end_submit()
+
+
+def submit_and_log(company, title, clean_url, hosted_url, score, guessed):
     # Click Submit Application button
     print(f"Clicking 'SUBMIT APPLICATION' for [{company}] {title}...")
-    run_chrome_js('''
+    sub = parse_json(run_chrome_js('''
     (() => {
+        const found = __PHRASES__;
         const btn = document.querySelector("#btn-submit") || Array.from(document.querySelectorAll("button, input[type=submit]")).find(b => (b.innerText || b.value || "").toLowerCase().includes("submit application"));
         if (btn && !btn.disabled) {
             btn.scrollIntoView({ behavior: "instant", block: "center" });
             btn.click();
-            return "CLICKED_SUBMIT";
+            return JSON.stringify({ clicked: true, url: location.href, found: found });
         }
-        return "NO_SUBMIT_BTN";
+        return JSON.stringify({ clicked: false });
     })()
-    ''')
+    '''.replace('__PHRASES__', PHRASES_JS)))
+    if not sub.get('clicked'):
+        print("Submit button not found or disabled. Not logging.")
+        return False
     time.sleep(4.0)
 
     # Verify confirmation receipt
@@ -300,37 +291,25 @@ def process_job(job):
         const err = Array.from(document.querySelectorAll('.error-message, .posting-error, [class*="error"]')).filter(e => e.offsetHeight > 0).map(e => (e.innerText||'').trim()).filter(Boolean).slice(0, 3).join(' | ');
         const hasBotBlock = text.includes("hcaptcha") || text.includes("please verify you are human") ||
                             Array.from(document.querySelectorAll("iframe")).some(f => f.offsetWidth > 50 && /hcaptcha|recaptcha|turnstile/i.test(f.src || ""));
-        const confirmed = url.includes("thanks") || 
-                          url.includes("already-received") || 
-                          text.includes("application was already submitted") || 
-                          text.includes("thank you for applying") || 
-                          text.includes("your application has been submitted") || 
-                          text.includes("we have received your application") || 
-                          title.includes("application received") || 
-                          title.includes("thank you");
-        return JSON.stringify({ confirmed: confirmed, url: url, err: err, hasBotBlock: hasBotBlock });
+        const already = url.includes("already-received") || text.includes("application was already submitted") || text.includes("already applied");
+        return JSON.stringify({ found: __PHRASES__, already: already, url: url, err: err, hasBotBlock: hasBotBlock });
     })()
-    '''
-    raw_v = run_chrome_js(verify_js)
-    try:
-        vinfo = json.loads(raw_v)
-    except:
-        vinfo = {}
+    '''.replace('__PHRASES__', PHRASES_JS)
+    vinfo = parse_json(run_chrome_js(verify_js))
 
-    if vinfo.get('confirmed'):
-        today_str = datetime.now().strftime('%Y-%m-%d')
-        with open(APPLIED_CSV, 'a', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow([today_str, company, title, hosted_url or clean_url, '95.0', 'applied', 'lever_direct_applied'])
-        try:
-            shutil.copy2(APPLIED_CSV, CANONICAL_CSV)
-        except Exception:
-            pass
+    if vinfo.get('already'):
+        print("Lever says this application was already submitted earlier. Skipping (not a new application).")
+        record_failed(clean_url)
+        return False
+
+    if confirmed(sub, vinfo, ['thanks']):
+        config.log_application(company, title, hosted_url or clean_url, score, 'applied', SOURCE, note="; ".join(guessed)[:500])
         print(f"\n>>> SUCCESS: Logged [{company} - {title}] in applied.csv! <<<\n")
         return True
     else:
         print(f"Submission verification failed (bot={vinfo.get('hasBotBlock')}, err={vinfo.get('err')}). URL: {vinfo.get('url')}")
-        record_failed(clean_url)
+        if vinfo:  # empty = run_js timed out (transient)
+            record_failed(clean_url)
         return False
 
 def main():
@@ -341,13 +320,16 @@ def main():
     print(f"Overall Total Verified Applied: {total_applied} / {TARGET_TOTAL}")
     print(f"Remaining Lever Quota Today: {MAX_LEVER_TODAY - today_lever}")
     print(f"{'#'*65}\n")
+    if not any_resume_exists():
+        print(f"[ABORT] No resume file found (checked {config.RESUME_PATH} and automation.resume_tracks). Add one and rerun.")
+        return
+
 
     if not os.path.exists(QUEUE_FILE):
         print(f"Queue file {QUEUE_FILE} not found.")
         return
 
-    with open(QUEUE_FILE, 'r') as f:
-        queue = json.load(f)
+    queue = config.load_json(QUEUE_FILE, [])
 
     print(f"Loaded {len(queue)} strictly vetted startup IT jobs from queue.")
 
