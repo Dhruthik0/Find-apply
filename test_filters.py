@@ -91,6 +91,12 @@ cases = [
     ("Graduation month", ["January", "July", "August"], "August"),
     ("Field of study", ["Mechanical", "Computer Science", "Other"], "Computer Science"),
     ("University", ["IIT Bombay", "Other"], "Other"),
+    ("Are you comfortable with our standard working hours?", ["Yes", "No"], "Yes"),
+    ("Do you have experience related to REST APIs?", ["Yes", "No"], "Yes"),
+    ("Have you worked at a startup before?", ["Yes", "No"], "Yes"),
+    ("Do you have a master's degree?", ["Yes", "No"], "No"),
+    ("Do you have a bachelor's degree?", ["Yes", "No"], "Yes"),
+    ("Are you related to anyone working here?", ["Yes", "No"], "No"),
     ("Have you signed a non-compete?", ["Yes", "No"], "No"),
 ]
 if shutil.which("node"):

@@ -155,7 +155,7 @@ var __JA = (function (C, SKILLS, TERMS) {
       return num(C.percentage);
     }
     if (has('graduation year', 'year of graduation', 'passing year', 'year of passing', 'passout', 'pass out', 'batch', 'graduating')) return opts.length ? pick(opts, new RegExp(esc(C.graduation_year))) : val(C.graduation_year);
-    if (has('bachelor', 'degree') && yesNoQ) return yn(opts, true);
+    if (has('bachelor', 'degree') && yesNoQ) return yn(opts, !has('master', 'm.tech', 'mtech', 'mba', 'phd', 'doctor', 'post-grad', 'postgrad'));
     const orOther = re => pick(opts, re) || pick(opts, /^other/i);
     if (has('graduation month', 'month of graduation', 'passing month', 'end month')) {
       const m = parseInt(C.graduation_end_month, 10);
@@ -192,9 +192,9 @@ var __JA = (function (C, SKILLS, TERMS) {
     if (has('headline')) return text(C.headline);
 
     // Yes/no facts
-    if (has('non-compete', 'non compete', 'noncompete', 'nda', 'restrictive covenant')) return yn(opts, false);
-    if (has('relative', 'family member', 'related to', 'know anyone')) return yn(opts, false);
-    if (has('previously worked', 'worked here', 'worked for us', 'former employee', 'previously employed', 'ever been employed', 'worked at')) return yn(opts, false);
+    if (has('non-compete', 'non compete', 'noncompete', 'restrictive covenant') || term(q, 'nda')) return yn(opts, false);
+    if (has('relative', 'family member', 'related to anyone', 'related to someone', 'related to any', 'know anyone')) return yn(opts, false);
+    if (has('previously worked', 'worked here', 'worked for us', 'worked at this', 'worked at our', 'former employee', 'previously employed', 'ever been employed')) return yn(opts, false);
     if (has('18 years', 'at least 18', 'over 18', 'of legal age')) return yn(opts, true);
     if (has('newsletter', 'marketing', 'promotional')) return yn(opts, false);
     if (has('consent', 'privacy', 'terms', 'acknowledge', 'i agree', 'agree to', 'certify', 'accurate', 'true and complete', 'background check', 'future opportunities', 'talent community')) return yn(opts, true);
