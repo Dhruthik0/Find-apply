@@ -11,6 +11,7 @@ from experience_filter import is_valid_fresher_job, DOMAIN_BLACKLIST, STRICT_SEN
 from otp_helper import solve_chrome_tab_otp
 import chrome_tab_manager
 import config
+import form_answers
 
 RESUME_PATH = config.RESUME_PATH
 APPLIED_CSV = config.APPLIED_CSV
@@ -25,34 +26,38 @@ SENIOR_BLACKLIST = STRICT_SENIOR_BLACKLIST + [
     '3+ year', '4+ year', '5+ year', '6+ year', '7+ year', '8+ year'
 ]
 
-PDF_B64 = ""
-if os.path.exists(RESUME_PATH):
-    with open(RESUME_PATH, 'rb') as f:
-        PDF_B64 = base64.b64encode(f.read()).decode('utf-8')
-else:
-    print(f"[Ashby] Warning: resume not found at {RESUME_PATH}")
-
 GENERIC_COMPANIES = {'confidential', 'companynameconfidential', 'techstartup', 'companyname', 'clientof', 'hiringfor'}
 FAILED_FILE = '/tmp/failed_ashby_jobs.json'
+SOURCE = "ashby_direct_applied"
+SUCCESS_PHRASES = ['application was successfully submitted', 'application submitted', 'application success',
+                   'thank you for submitting', 'thanks for submitting', 'thank you for applying', 'thanks for applying',
+                   'we have received your application', "we've received your", 'application received',
+                   'your application has been submitted']
+
+# --- Fill/verify helpers (same block in each ATS runner) -----------------------------------
+# __JA.answer (form_answers) answers every question from config facts. The helpers below use only
+# var/function so the snippet can be injected into the same page repeatedly.
+from form_answers import JA_JS, resume_b64, any_resume_exists, parse_json, step, confirmed
+
+PHRASES_JS = r'''(() => { const t = ((document.body.innerText || '') + ' ' + document.title).toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' '); return __P__.filter(p => t.includes(p)); })()'''.replace('__P__', json.dumps(SUCCESS_PHRASES))
+
+# -------------------------------------------------------------------------------------------
+
 
 def get_failed_jobs():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE) as f:
-                return set(json.load(f))
-        except:
-            return set()
-    return set()
+    return config.load_failed(FAILED_FILE)
 
 def record_failed_job(u, jid=""):
-    failed = get_failed_jobs()
-    if u: failed.add(u)
-    if jid: failed.add(jid)
-    try:
-        with open(FAILED_FILE, 'w') as f:
-            json.dump(list(failed), f)
-    except:
-        pass
+    config.record_failed(FAILED_FILE, u)
+    if jid:
+        config.record_failed(FAILED_FILE, jid)
+
+def needs_answer(company, title, apply_url, jid, score, q):
+    print(f"  -> [NEEDS-ANSWER] No truthful answer for required question: {q}")
+    config.log_application(company, title, apply_url, score, "needs_answer", SOURCE, note=q)
+    record_failed_job(apply_url, jid)
+    return False
+
 
 def get_stats():
     applied = set()
@@ -92,19 +97,25 @@ def apply_ashby_job(job):
     url = job['url'].rstrip('/')
     apply_url = url if url.endswith('/application') else f"{url}/application"
     jid = job.get('id', '')
+    score = job.get('score')
+    score = 98.0 if score in ('', None) else score
+    guessed = []
 
     # Strict fresher validation (0 or 1 year experience ONLY)
     is_fresher, reason = is_valid_fresher_job(title, "", apply_url, company_name=company)
     if not is_fresher:
         print(f"[REJECT-NON-FRESHER] [{company}] {title}: {reason}")
+        record_failed_job(apply_url, jid)
         return False
 
     t_low = title.lower()
     if any(re.search(r'\b' + re.escape(s) + r'\b', t_low) for s in SENIOR_BLACKLIST):
         print(f"[SKIP-SENIOR] [{company}] {title}")
+        record_failed_job(apply_url, jid)
         return False
     if any(re.search(r'\b' + re.escape(d) + r'\b', t_low) for d in DOMAIN_BLACKLIST):
         print(f"[SKIP-DOMAIN] [{company}] {title}")
+        record_failed_job(apply_url, jid)
         return False
 
     applied, total_applied, today_ashby, recent_companies = get_stats()
@@ -113,7 +124,7 @@ def apply_ashby_job(job):
         print(f"[SKIP-7DAY-COMPANY-LIMIT] Already applied to '{company}' in past 7 days.")
         return False
 
-    if apply_url in applied or url in applied or jid in applied:
+    if apply_url in applied or url in applied or (jid and jid in applied):
         print(f"[SKIP] Already applied: [{company}] {title}")
         return False
 
@@ -123,6 +134,11 @@ def apply_ashby_job(job):
 
     if total_applied >= TARGET_TOTAL:
         print(f"[TARGET] Grand target {TARGET_TOTAL} reached!")
+        return False
+
+    pdf_b64 = resume_b64(title)
+    if not pdf_b64:
+        print(f"[SKIP] Resume for '{title}' is missing or empty: {config.resume_for(title)[1]}")
         return False
 
     print(f"\n==========================================")
@@ -167,6 +183,10 @@ def apply_ashby_job(job):
         pdict = json.loads(inspect_raw)
     except:
         pdict = {}
+    if not pdict:
+        print("  -> Page check timed out (transient). Skipping for now.")
+        return False
+
 
     if pdict.get('hasCaptcha'):
         print("  -> Captcha detected. Skipping immediately.")
@@ -193,6 +213,16 @@ def apply_ashby_job(job):
     fill_js = r'''
     (() => {
         const C = __CANDIDATE_JSON__;
+        // Date fields: graduation/end dates get the graduation date, start/joining dates get today
+        // (notice period is immediate); any other date is left empty.
+        const __dateFor = h => {
+            if (/graduat|end date|completion|passing/.test(h)) return C.graduation_date;
+            if (/start|join|available|earliest|when can/.test(h)) {
+                const t = new Date();
+                return String(t.getMonth() + 1).padStart(2, '0') + '/' + String(t.getDate()).padStart(2, '0') + '/' + t.getFullYear();
+            }
+            return null;
+        };
         function setVal(el, val) {
             if (!el) return;
             el.focus();
@@ -218,63 +248,52 @@ def apply_ashby_job(job):
         const phoneInp = document.getElementById('_systemfield_phone') || document.querySelector('input[type="tel"], input[name*="phone" i]');
         if (phoneInp) setVal(phoneInp, C.phone);
 
-        // Iterate through all field entries
+        // Field entries. Only leaf entries (no nested entry/fieldset), so a wrapper's heading is never
+        // used for another question's input or buttons.
+        function titleOf(el) {
+            const e = el.closest('.ashby-application-form-field-entry, fieldset');
+            if (!e) return __lbl(el);
+            const t = e.querySelector('.ashby-application-form-question-title, legend');
+            const q = ((t && t.innerText) || e.innerText.split('\n')[0] || '').trim();
+            return q + (e.querySelector('[class*="required" i]') ? ' *' : '');
+        }
         document.querySelectorAll('.ashby-application-form-field-entry, fieldset, div[class*="field"]').forEach(entry => {
-            const heading = (entry.innerText.split('\n')[0] || '').toLowerCase();
+            if (entry.querySelector('.ashby-application-form-field-entry, fieldset')) return;
+            const heading = titleOf(entry.querySelector('input, textarea, select, button') || entry);
+            const hLow = heading.toLowerCase();
             const textInp = entry.querySelector('input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="submit"]):not([type="button"]):not(.ashby-application-form-input-autocomplete):not([role="combobox"]), textarea');
-            
-            if (textInp) {
-                if (textInp.classList.contains('ashby-application-form-input-date') || (textInp.placeholder || '').toLowerCase().includes('date') || heading.includes('date') || heading.includes('graduat')) {
-                    setVal(textInp, C.graduation_date);
-                } else if (heading.includes('name')) setVal(textInp, C.full_name);
-                else if (heading.includes('email')) setVal(textInp, C.email);
-                else if (heading.includes('phone')) setVal(textInp, C.phone);
-                else if (heading.includes('linkedin')) setVal(textInp, C.linkedin_url);
-                else if (heading.includes('github')) setVal(textInp, C.github_url);
-                else if (heading.includes('website') || heading.includes('portfolio') || heading.includes('url') || heading.includes('link') || heading.includes('exercise') || heading.includes('project') || textInp.type === 'url') setVal(textInp, C.portfolio_url || C.github_url);
-                else if (heading.includes('school') || heading.includes('university') || heading.includes('college')) setVal(textInp, C.university);
-                else if (heading.includes('degree')) setVal(textInp, C.degree);
-                else if (heading.includes('major') || heading.includes('discipline') || heading.includes('study')) setVal(textInp, C.major);
-                else if (heading.includes('hear') || heading.includes('source') || heading.includes('referral')) setVal(textInp, C.referral_source);
-                else if (heading.includes('company')) setVal(textInp, C.current_company);
-                else if (heading.includes('notice')) setVal(textInp, C.notice_period_days);
-                else if (heading.includes('salary') || heading.includes('ctc') || heading.includes('compensation')) setVal(textInp, C.expected_ctc_inr);
-                else if (heading.includes('experience') || heading.includes('years') || textInp.type === 'number') setVal(textInp, C.experience_years);
-                else if (heading.includes('city') || heading.includes('location') || heading.includes('located') || heading.includes('based') || heading.includes('working from') || heading.includes('country')) setVal(textInp, C.location);
-                else if (textInp.tagName.toLowerCase() === 'textarea') {
-                    setVal(textInp, C.summary);
-                } else if (!textInp.value) {
-                    if (textInp.type === 'url') setVal(textInp, C.github_url);
-                    else if (textInp.type === 'number') setVal(textInp, '0');
-                    else setVal(textInp, 'Fresher / Open to Opportunities');
+
+            if (textInp && !textInp.value) {
+                if (textInp.classList.contains('ashby-application-form-input-date') || (textInp.placeholder || '').toLowerCase().includes('date') || hLow.includes('date') || hLow.includes('graduat')) {
+                    const d = __dateFor(hLow);
+                    if (d) setVal(textInp, d);
+                } else {
+                    const a = (textInp.type === 'url' && !/linkedin|github/.test(hLow)) ? (C.portfolio_url || C.github_url)
+                            : __ans(heading, [], textInp.type === 'number' ? 'number' : '', __req(textInp, heading));
+                    if (a !== null) setVal(textInp, a);
                 }
             }
 
-            // Button choices (e.g. Yes/No pills)
-            const buttons = Array.from(entry.querySelectorAll('button'));
-            if (buttons.length > 0) {
-                let choiceBtn = null;
-                if (heading.includes('sponsor') || heading.includes('visa')) {
-                    choiceBtn = entry.querySelector('button[data-option="no"]') || buttons.find(b => b.innerText.trim().toLowerCase() === 'no');
-                } else if (heading.includes('authorized') || heading.includes('eligible') || heading.includes('legally')) {
-                    choiceBtn = entry.querySelector('button[data-option="yes"]') || buttons.find(b => b.innerText.trim().toLowerCase() === 'yes');
-                } else {
-                    choiceBtn = entry.querySelector('button[data-option="yes"]') || buttons.find(b => b.innerText.trim().toLowerCase() === 'yes') || buttons[0];
-                }
-                if (choiceBtn) {
-                    choiceBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-                    choiceBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-                    choiceBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-                    choiceBtn.click();
+            // Button choices (pills): only option buttons of this question, never submit/upload buttons
+            if (entry.matches('.ashby-application-form-field-entry, fieldset') && !entry.querySelector('.ashby-application-form-input-yesno, [class*="yesno"], input[type="file"]')) {
+                const buttons = Array.from(entry.querySelectorAll('button')).filter(b =>
+                    b.getAttribute('type') !== 'submit' && !b.matches('.ashby-application-form-submit-button') &&
+                    !/submit|upload|attach|apply|remove|replace|cancel|accept all|necessary only/i.test(b.innerText || ''));
+                if (buttons.length > 1) {
+                    const texts = buttons.map(b => (b.innerText || '').trim());
+                    const choiceBtn = buttons[texts.indexOf(__ans(heading, texts, '', /[*✱]/.test(heading)))];
+                    if (choiceBtn) {
+                        choiceBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                        choiceBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                        choiceBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                        choiceBtn.click();
+                    }
                 }
             }
 
             // Select elements
             const selectEl = entry.querySelector('select');
-            if (selectEl && selectEl.options.length > 1) {
-                selectEl.selectedIndex = 1;
-                selectEl.dispatchEvent(new Event('change', { bubbles: true }));
-            }
+            if (selectEl) __select(selectEl, heading);
         });
 
         // Dedicated Education History Handler
@@ -286,9 +305,9 @@ def apply_ashby_job(job):
                 schoolInp.select();
                 try {
                     document.execCommand('selectAll', false, null);
-                    document.execCommand('insertText', false, 'Technology');
+                    document.execCommand('insertText', false, C.university);
                 } catch(e) {
-                    schoolInp.value = 'Technology';
+                    schoolInp.value = C.university;
                 }
                 schoolInp.dispatchEvent(new Event('input', { bubbles: true }));
                 schoolInp.dispatchEvent(new Event('change', { bubbles: true }));
@@ -317,86 +336,43 @@ def apply_ashby_job(job):
                 endSelects[1].dispatchEvent(new Event('change', { bubbles: true }));
             }
 
+            // "Currently studying" only while the configured graduation date is still ahead
             const stillStudentCb = eduContainer.querySelector('input[type="checkbox"][id*="isCurrent" i]');
-            if (stillStudentCb && !stillStudentCb.checked) {
+            const stillStudying = new Date(+C.graduation_year, (+C.graduation_end_month || 8) - 1, 28) > new Date();
+            if (stillStudentCb && stillStudying && !stillStudentCb.checked) {
                 stillStudentCb.click();
-                stillStudentCb.checked = true;
-                stillStudentCb.dispatchEvent(new Event('change', { bubbles: true }));
             }
         }
 
-        // Dedicated Datepicker inputs handler
+        // Dedicated Datepicker inputs handler (empty ones only)
         document.querySelectorAll('.ashby-application-form-input-date, input[placeholder*="Pick date" i]').forEach(dInp => {
-            setVal(dInp, C.graduation_date);
+            if (dInp.value) return;
+            const d = __dateFor(titleOf(dInp).toLowerCase());
+            if (!d) return;
+            setVal(dInp, d);
             dInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
         });
 
-        // Universal Radio Group Handler: group all radio inputs by name
-        const radioGroups = {};
-        document.querySelectorAll('input[type="radio"]').forEach(r => {
-            const grpName = r.name || 'unnamed_group';
-            if (!radioGroups[grpName]) radioGroups[grpName] = [];
-            radioGroups[grpName].push(r);
-        });
-        Object.keys(radioGroups).forEach(name => {
-            const list = radioGroups[name];
-            if (!list.some(r => r.checked)) {
-                const target = list.find(r => r.value === 'given' || (r.value || '').toLowerCase() === 'yes' || r.value === 'true' || r.value === 'notGiven') || list[0];
-                if (target) {
-                    ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evt => {
-                        target.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
-                    });
-                    target.checked = true;
-                    target.dispatchEvent(new Event('change', { bubbles: true }));
-                    target.dispatchEvent(new Event('input', { bubbles: true }));
-                }
-            }
-        });
+        // Radio groups (grouped by name): answer from each radio's own label
+        __groups('input[type="radio"]').forEach(list => __radio(list, titleOf(list[0])));
 
-        // Checkbox groups: group by container or name so we only select 1 option per group
-        const cbGroups = {};
-        document.querySelectorAll('input[type="checkbox"]:not(._input_1svni_78)').forEach(cb => {
+        // Checkboxes: one group per name or question container; tick only what __JA answers
+        const cbGroups = new Map();
+        document.querySelectorAll('input[type="checkbox"]:not(._input_1svni_78):not([id*="isCurrent" i])').forEach(cb => {
             if (cb.closest('.ashby-application-form-input-yesno, [class*="yesno"]')) return;
-            const grp = cb.closest('.ashby-application-form-input-checkbox-group, [class*="checkbox-group"], ul, ol, div[role="group"]') || cb.parentElement;
-            const key = cb.name || (grp ? (grp.getAttribute('data-field-path') || grp.id || grp.className) : 'misc');
-            if (!cbGroups[key]) cbGroups[key] = [];
-            cbGroups[key].push(cb);
+            const key = cb.name || cb.closest('.ashby-application-form-input-checkbox-group, [class*="checkbox-group"], ul, ol, div[role="group"], .ashby-application-form-field-entry') || cb;
+            if (!cbGroups.has(key)) cbGroups.set(key, []);
+            cbGroups.get(key).push(cb);
         });
-        Object.keys(cbGroups).forEach(key => {
-            const list = cbGroups[key];
-            if (!list.some(c => c.checked)) {
-                const target = list.find(c => (c.name || '').toLowerCase().includes('he/his') || (c.id || '').toLowerCase().includes('he')) || list[0];
-                if (target) {
-                    ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evt => {
-                        target.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
-                    });
-                    target.checked = true;
-                    target.dispatchEvent(new Event('change', { bubbles: true }));
-                    target.dispatchEvent(new Event('input', { bubbles: true }));
-                }
-            }
-        });
-
-        // Standalone checkboxes (agreements, acknowledgements, terms)
-        document.querySelectorAll('input[type="checkbox"]:not(._input_1svni_78)').forEach(cb => {
-            if (cb.closest('.ashby-application-form-input-yesno, [class*="yesno"]')) return;
-            if (!cb.checked) {
-                const text = (cb.closest('label')?.innerText || cb.parentElement?.innerText || '').toLowerCase();
-                if (text.includes('agree') || text.includes('consent') || text.includes('term') || text.includes('acknowledge') || text.includes('certif')) {
-                    cb.click();
-                    cb.checked = true;
-                    cb.dispatchEvent(new Event('change', { bubbles: true }));
-                    cb.dispatchEvent(new Event('input', { bubbles: true }));
-                }
-            }
-        });
+        cbGroups.forEach(list => __checks(list, list.length > 1 ? titleOf(list[0]) : ''));
 
         // Dedicated Yes/No pill handler
         document.querySelectorAll('.ashby-application-form-input-yesno, [class*="yesno"]').forEach(yn => {
-            const heading = (yn.closest('.ashby-application-form-field-entry')?.innerText || yn.parentElement?.innerText || '').toLowerCase();
+            const heading = titleOf(yn);
             const yesBtn = yn.querySelector('button[data-option="yes"]') || Array.from(yn.querySelectorAll('button')).find(b => b.innerText.trim().toLowerCase() === 'yes');
             const noBtn = yn.querySelector('button[data-option="no"]') || Array.from(yn.querySelectorAll('button')).find(b => b.innerText.trim().toLowerCase() === 'no');
-            const targetBtn = (heading.includes('sponsor') || heading.includes('visa')) ? noBtn : yesBtn;
+            const a = __ans(heading, ['Yes', 'No'], '', /[*✱]/.test(heading));
+            const targetBtn = a === 'Yes' ? yesBtn : (a === 'No' ? noBtn : null);
             if (targetBtn) {
                 ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evt => {
                     targetBtn.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
@@ -406,12 +382,8 @@ def apply_ashby_job(job):
         });
 
         // All remaining unselected selects
-        document.querySelectorAll('select').forEach(sel => {
-            if (!sel.disabled && sel.selectedIndex <= 0 && sel.options.length > 1) {
-                sel.selectedIndex = 1;
-                sel.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-        });
+        document.querySelectorAll('select').forEach(sel => __select(sel, titleOf(sel)));
+
 
         // Dismiss cookie banner if present
         const cookieBtn = Array.from(document.querySelectorAll('button')).find(b => {
@@ -420,10 +392,12 @@ def apply_ashby_job(job):
         });
         if (cookieBtn) cookieBtn.click();
 
-        return 'FILLED_TEXT';
+        return __result('FILLED_TEXT');
     })()
     '''
-    run_chrome_js(fill_js.replace("__CANDIDATE_JSON__", json.dumps(C)))
+    q = step(run_chrome_js(JA_JS + fill_js.replace("__CANDIDATE_JSON__", json.dumps(C))), guessed)
+    if q:
+        return needs_answer(company, title, apply_url, jid, score, q)
     time.sleep(0.8)
 
     # Resolve each Ashby Autocomplete / Combobox sequentially so focus never steals the previous dropdown
@@ -434,11 +408,11 @@ def apply_ashby_job(job):
         cb_cnt = 0
 
     for cb_idx in range(min(cb_cnt, 8)):
-        run_chrome_js(f'''
+        info = parse_json(run_chrome_js(f'''
         (() => {{
             const ac = document.querySelectorAll('input.ashby-application-form-input-autocomplete, input[role="combobox"]')[{cb_idx}];
-            if (!ac) return 'MISSING';
-            if (ac.value && ac.value.trim().length > 2) return 'ALREADY_SET';
+            if (!ac) return JSON.stringify({{ status: 'MISSING' }});
+            if (ac.value && ac.value.trim().length > 2) return JSON.stringify({{ status: 'ALREADY_SET' }});
             let p = ac.parentElement;
             let heading = '';
             while (p && p !== document.body) {{
@@ -466,42 +440,43 @@ def apply_ashby_job(job):
             }}
             ac.dispatchEvent(new Event('input', {{ bubbles: true }}));
             ac.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            return 'TYPED_' + query;
+            return JSON.stringify({{ status: 'TYPED', heading: heading, query: query }});
         }})()
-        ''')
+        '''))
+        if info.get('status') != 'TYPED':
+            continue
         time.sleep(0.95)
-        run_chrome_js('''
+        res = run_chrome_js(JA_JS + '''
         (() => {
+            const HEADING = __HEADING__, QUERY = __QUERY__;
             const opts = Array.from(document.querySelectorAll('[role="option"], [data-floating-ui-portal] [role="option"], [data-floating-ui-portal] li')).filter(el => el.offsetHeight > 0 && (el.innerText || '').trim().length > 0);
             if (opts.length > 0) {
-                const match = opts.find(o => o.innerText.toLowerCase().includes('bengaluru')) ||
-                              opts.find(o => o.innerText.trim() === 'India') ||
-                              opts.find(o => o.innerText.toLowerCase().includes('india')) ||
-                              opts.find(o => o.innerText.toLowerCase().includes('linkedin')) ||
-                              opts.find(o => o.innerText.toLowerCase().includes('career')) ||
-                              opts.find(o => o.innerText.toLowerCase().includes('online')) ||
-                              opts.find(o => o.innerText.toLowerCase().includes('technol')) ||
-                              opts.find(o => o.innerText.toLowerCase().includes('institut')) ||
-                              opts.find(o => o.innerText.toLowerCase().includes('universit')) ||
-                              opts[0];
+                const texts = opts.map(o => o.innerText.trim());
+                const ql = QUERY.toLowerCase();
+                const match = (ql.length > 2 && (opts.find(o => o.innerText.trim().toLowerCase() === ql) || opts.find(o => o.innerText.toLowerCase().includes(ql)))) ||
+                              opts[texts.indexOf(__ans(HEADING, texts, '', /[*\u2731]/.test(HEADING)))];
                 if (match) {
                     ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evt => {
                         match.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
                     });
                     match.click();
-                    return 'CLICKED_OPTION: ' + match.innerText.trim();
+                    return __result('CLICKED_OPTION: ' + match.innerText.trim());
                 }
+                return __result('NO_MATCH');
             }
-            return 'NO_OPTIONS_OPEN';
+            return __result('NO_OPTIONS_OPEN');
         })()
-        ''')
+        '''.replace('__HEADING__', json.dumps(info.get('heading') or '')).replace('__QUERY__', json.dumps(info.get('query') or '')))
+        q = step(res, guessed)
+        if q:
+            return needs_answer(company, title, apply_url, jid, score, q)
         time.sleep(0.4)
 
     # Attach resume via DataTransfer directly on Ashby file input & dropzone
     attach_js = f'''
     (() => {{
         try {{
-            const byteCharacters = atob('{PDF_B64}');
+            const byteCharacters = atob('{pdf_b64}');
             const byteNumbers = new Array(byteCharacters.length);
             for (let i = 0; i < byteCharacters.length; i++) {{
                 byteNumbers[i] = byteCharacters.charCodeAt(i);
@@ -544,28 +519,33 @@ def apply_ashby_job(job):
     run_chrome_js('''
     (() => {
         const opts = Array.from(document.querySelectorAll('[role="option"], [data-floating-ui-portal] li')).filter(el => (el.innerText || '').trim().length > 0);
-        if (opts.length > 0) {
-            const match = opts.find(o => o.innerText.trim() === 'India') ||
-                          opts.find(o => o.innerText.toLowerCase().includes('india')) ||
-                          opts.find(o => o.innerText.toLowerCase().includes('career')) ||
-                          opts[0];
-            if (match) {
-                ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evt => {
-                    match.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
-                });
-                match.click();
-            }
+        const match = opts.find(o => o.innerText.trim() === __COUNTRY__);
+        if (match) {
+            ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evt => {
+                match.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
+            });
+            match.click();
         }
     })()
-    ''')
+    '''.replace('__COUNTRY__', json.dumps(C['country'])))
     time.sleep(1.0)
 
     # Human-like pause before submitting to avoid Ashby anti-spam heuristics
     time.sleep(1.5)
+    # Protected window: a SIGTERM waits until the result row is written
+    config.begin_submit()
+    try:
+        return submit_and_log(company, title, apply_url, jid, score, guessed)
+    finally:
+        config.end_submit()
+
+
+def submit_and_log(company, title, apply_url, jid, score, guessed):
     # Submit application
     print("  -> Clicking Submit Application...")
-    run_chrome_js('''
+    sub = parse_json(run_chrome_js('''
     (() => {
+        const found = __PHRASES__;
         const btn = document.querySelector('.ashby-application-form-submit-button') ||
                     Array.from(document.querySelectorAll('button, input[type="submit"]')).find(b => {
                         const t = (b.innerText || b.value || '').trim().toLowerCase();
@@ -577,11 +557,14 @@ def apply_ashby_job(job):
                 btn.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
             });
             btn.click();
-            return "CLICKED_SUBMIT";
+            return JSON.stringify({ clicked: true, url: location.href, found: found });
         }
-        return "NO_SUBMIT_BUTTON";
+        return JSON.stringify({ clicked: false });
     })()
-    ''')
+    '''.replace('__PHRASES__', PHRASES_JS)))
+    if not sub.get('clicked'):
+        print("  -> Submit button not found. Not logging.")
+        return False
 
     time.sleep(3.0)
     solve_chrome_tab_otp(TAB_IDX, company)
@@ -590,54 +573,23 @@ def apply_ashby_job(job):
     vdict = {}
     for _ in range(12):
         time.sleep(1.0)
-        verify_raw = run_chrome_js(r'''
+        vdict = parse_json(run_chrome_js(r'''
         (() => {
-            const rawText = (document.body.innerText || '').toLowerCase();
-            const text = rawText.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
-            const url = window.location.href.toLowerCase();
-            const success = url.includes('/submitted') || 
-                            url.includes('/confirmation') || 
-                            url.includes('/success') ||
-                            text.includes('application was successfully submitted') || 
-                            text.includes('application submitted') || 
-                            text.includes('application success') ||
-                            text.includes('thank you for submitting') ||
-                            text.includes('thanks for submitting') ||
-                            text.includes('thank you for applying') || 
-                            text.includes('thanks for applying') || 
-                            text.includes('thank you for your interest') ||
-                            text.includes('we have received your application') ||
-                            text.includes("we've received your") ||
-                            text.includes('application received') ||
-                            text.includes('your application has been submitted') ||
-                            text.includes("we will contact you") ||
-                            text.includes("we'll contact you");
+            const url = window.location.href;
             const isLoading = !!document.querySelector('._loading_zyh3g_82, [class*="loading"], [aria-busy="true"]');
             return JSON.stringify({
-                success: success,
+                url: url,
+                found: __PHRASES__,
                 loading: isLoading,
                 snippet: (document.body.innerText || '').slice(0, 200).split('\n').join(' ')
             });
         })()
-        ''')
-        try:
-            vdict = json.loads(verify_raw)
-            if vdict.get('success'):
-                break
-        except:
-            pass
+        '''.replace('__PHRASES__', PHRASES_JS)))
+        if confirmed(sub, vdict, ['/submitted', '/confirmation', '/success']):
+            break
 
-    if vdict.get('success'):
-        today = datetime.now().strftime("%Y-%m-%d")
-        with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow([today, company, title, apply_url, 98.0, "applied", "ashby_direct_applied"])
-        try:
-            with open(CANONICAL_CSV, 'a', encoding='utf-8', newline='') as f:
-                writer = csv.writer(f)
-                writer.writerow([today, company, title, apply_url, 98.0, "applied", "ashby_direct_applied"])
-        except Exception:
-            pass
+    if confirmed(sub, vdict, ['/submitted', '/confirmation', '/success']):
+        config.log_application(company, title, apply_url, score, "applied", SOURCE, note="; ".join(guessed)[:500])
         applied, total_applied, today_ashby, _ = get_stats()
         print(f"  >>> SUCCESS: [{company} - {title}] LOGGED in applied.csv! Cumulative Total: {total_applied} / {TARGET_TOTAL} <<<")
         return True
@@ -652,7 +604,8 @@ def apply_ashby_job(job):
         except:
             pass
         print(f"  -> Submission verification failed. Snippet: {vdict.get('snippet', '')} | Errors: {err_msg}")
-        record_failed_job(apply_url, jid)
+        if vdict:  # empty = run_js timed out (transient)
+            record_failed_job(apply_url, jid)
         return False
 
 def main():
@@ -664,6 +617,10 @@ def main():
     print(f"Remaining to Target: {TARGET_TOTAL - total_applied}")
     print("==================================================")
 
+    if not any_resume_exists():
+        print(f"[ABORT] No resume file found (checked {config.RESUME_PATH} and automation.resume_tracks). Add one and rerun.")
+        return
+
     if total_applied >= TARGET_TOTAL:
         print(f"TARGET {TARGET_TOTAL} ALREADY REACHED!")
         return
@@ -672,8 +629,7 @@ def main():
         print(f"Queue file {QUEUE_FILE} not found!")
         return
 
-    with open(QUEUE_FILE, 'r', encoding='utf-8') as f:
-        queue = json.load(f)
+    queue = config.load_json(QUEUE_FILE, [])
 
     applied, total_applied, today_ashby, recent_companies = get_stats()
     failed_jobs = get_failed_jobs()
@@ -687,7 +643,7 @@ def main():
         u = job.get('url', '').rstrip('/')
         apply_u = u if u.endswith('/application') else f"{u}/application"
         jid = job.get('id', '')
-        if apply_u in applied or u in applied or jid in applied or apply_u in failed_jobs or u in failed_jobs or (jid and jid in failed_jobs):
+        if apply_u in applied or u in applied or (jid and jid in applied) or apply_u in failed_jobs or u in failed_jobs or (jid and jid in failed_jobs):
             continue
         if comp_clean and comp_clean not in GENERIC_COMPANIES and comp_clean in recent_companies:
             continue

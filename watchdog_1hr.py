@@ -26,7 +26,7 @@ def get_applied_count():
 
 def check_orchestrator_running():
     try:
-        res = subprocess.run(['pgrep', '-f', 'orchestrator_to_3000.py'], capture_output=True, text=True)
+        res = subprocess.run(['pgrep', '-f', r'[Pp]ython.*orchestrator_to_3000\.py'], capture_output=True, text=True)
         pids = [p.strip() for p in res.stdout.split() if p.strip()]
         # Filter out current process PID
         my_pid = str(os.getpid())
@@ -37,10 +37,14 @@ def check_orchestrator_running():
 
 def restart_orchestrator():
     print("Restarting orchestrator_to_3000.py in background...")
-    subprocess.run(['pkill', '-f', 'orchestrator_to_3000.py'])
+    # A runner left over from a dead orchestrator would drive the same Chrome tab as the new one.
+    from orchestrator_to_3000 import STAGES
+    for _, script, _ in STAGES:
+        subprocess.run(['pkill', '-TERM', '-f', script])
     time.sleep(2)
-    cmd = f"{sys.executable} -u {ORCHESTRATOR_SCRIPT}"
-    proc = subprocess.Popen(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=open(LOG_FILE, 'a'), stderr=subprocess.STDOUT, cwd=config.BASE_DIR)
+    with open(LOG_FILE, 'a') as log:
+        proc = subprocess.Popen([sys.executable, '-u', ORCHESTRATOR_SCRIPT], stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT, cwd=config.BASE_DIR, start_new_session=True)
     print(f"Launched new orchestrator PID: {proc.pid}")
     return proc.pid
 

@@ -20,7 +20,11 @@ Automated job discovery, strict early-career filtering (`0-2 YOE`, tech roles on
    cp config.example.json config.json
    cp profile.example.md profile.md
    ```
-   Edit `config.json` with your name, email, phone, LinkedIn, GitHub, university, graduation year, CTC expectations, and resume upload filename.
+   Edit `config.json`:
+   - `candidate`: your facts (name, contact, education, CTC, notice, work authorization). Forms are answered from these.
+   - `automation.skills`: your skills (names from `TECH_TERMS` in `experience_filter.py`). Jobs are scored by how much of their JD's tech stack you have; below `min_match_score` they are skipped, and the queues are sorted best match first.
+   - `automation.resume_tracks`: one resume per role track (keywords matched against the job title); `general` is the fallback.
+   - `automation.max_min_years`, `allowed_locations`, `skip_stacks`, `daily_caps` / `default_daily_cap`, `extra_applied_logs` (TSV logs of jobs you applied to by hand, so they are never applied to again).
 
 3. **Add your resume PDF** (gitignored):
    Place your resume at `resume.pdf` in the repository root (or update `resume_filename` in `config.json`).
@@ -51,9 +55,11 @@ Automated job discovery, strict early-career filtering (`0-2 YOE`, tech roles on
    - `python3 run_indeed_today.py`
    - `python3 watchdog_1hr.py` (health check / auto-restart helper)
 
+   Check the filters, matching, form answers and OTP parsing (no browser needed): `python3 test_filters.py`
+
 ## Output & Personal Files (All Gitignored)
 
-- `applied.csv` / `applied_canonical.csv` — Application tracking log (`date,company,title,url,score,status,source`)
+- `applied.csv` / `applied_canonical.csv` — Application tracking log (`date,company,title,url,score,status,source,note`). `note` lists any form answers that were not facts from your config.
 - `config.json` & `profile.md` — Your private candidate profile
 - `resume.pdf` — Your resume
 - `orchestrator_watchdog.log` & `watchdog_history.json` — Runtime logs

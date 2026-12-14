@@ -7,9 +7,10 @@ import csv
 import re
 import shutil
 from datetime import datetime, timedelta
-from experience_filter import is_valid_fresher_job, is_posted_within_48_hours
+from experience_filter import is_valid_fresher_job, is_posted_within_48_hours, _has_term
 import chrome_tab_manager
 import config
+import form_answers
 
 APPLIED_CSV = config.APPLIED_CSV
 CANONICAL_CSV = config.CANONICAL_CSV
@@ -86,29 +87,8 @@ def sort_by_most_recent():
         if picked == 'SORTED':
             time.sleep(2.0)
 
-def append_csv(row):
-    url_norm = row[3].strip().rstrip('/')
-    if os.path.exists(APPLIED_CSV):
-        with open(APPLIED_CSV, 'r', encoding='utf-8', errors='ignore') as f:
-            for r in csv.reader(f):
-                if len(r) >= 6 and r[5].strip() == 'applied' and r[3].strip().rstrip('/') == url_norm:
-                    return False
-    with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-        csv.writer(f).writerow(row)
-    try:
-        shutil.copy2(APPLIED_CSV, CANONICAL_CSV)
-    except Exception:
-        pass
-    return True
-
 def load_query_cooldown():
-    if os.path.exists(QUERY_COOLDOWN_FILE):
-        try:
-            with open(QUERY_COOLDOWN_FILE, 'r') as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    return config.load_json(QUERY_COOLDOWN_FILE, {})
 
 def save_query_cooldown(cd):
     try:
@@ -119,25 +99,12 @@ def save_query_cooldown(cd):
 
 FAILED_WF_FILE = '/tmp/failed_wellfound_jobs.json'
 
-def load_seen_wf():
-    if os.path.exists(FAILED_WF_FILE):
-        try:
-            with open(FAILED_WF_FILE, 'r') as f:
-                return set(json.load(f))
-        except Exception:
-            pass
-    return set()
-
 def record_seen_wf(val):
     if val:
         SEEN_URLS.add(val)
-        try:
-            with open(FAILED_WF_FILE, 'w') as f:
-                json.dump(list(SEEN_URLS), f)
-        except Exception:
-            pass
+        config.record_failed(FAILED_WF_FILE, val)
 
-SEEN_URLS = load_seen_wf()
+SEEN_URLS = config.load_failed(FAILED_WF_FILE)
 
 GENERIC_COMPANIES = {'confidential', 'companynameconfidential', 'techstartup', 'companyname', 'clientof', 'hiringfor'}
 
@@ -160,7 +127,7 @@ def get_stats():
                         applied.add(m.group(1))
                     comp_title = f"{r[1].strip().lower()}--{r[2].strip().lower()}"
                     applied.add(comp_title)
-                    if r[0].strip().startswith(today_str) and ('wellfound' in u or 'wellfound' in r[6].lower()):
+                    if r[0].strip().startswith(today_str) and ('wellfound' in u or (len(r) > 6 and 'wellfound' in r[6].lower())):
                         today_wf += 1
                     try:
                         app_date = datetime.strptime(r[0].strip(), "%Y-%m-%d")
@@ -194,15 +161,13 @@ def check_and_handle_otp():
             time.sleep(5)
             from otp_helper import wait_for_otp
             otp = wait_for_otp(service_name='Wellfound', timeout_seconds=30)
-            if not otp:
-                otp = wait_for_otp(service_name=None, timeout_seconds=20)
             if otp:
                 print(f"🔑 [Wellfound] Entering OTP {otp}...")
                 run_js(f'''
                 (() => {{
                     const inp = document.querySelector('input[name*="code"], input[id*="code"], input[placeholder*="code"], input[autocomplete="one-time-code"]');
                     if (inp) {{
-                        inp.value = "{otp}";
+                        inp.value = {json.dumps(str(otp))};
                         inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
                         inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
                     }}
@@ -296,10 +261,10 @@ def process_jobs_on_page(query_url):
         is_fresher_link, r_link = is_valid_fresher_job(pure_title, "", href, card_date)
         if not is_fresher_link:
             continue
-        if any(sb in link_title_lower for sb in SENIOR_BLACKLIST):
+        if any(_has_term(link_title_lower, sb.strip()) for sb in SENIOR_BLACKLIST):
             continue
         clean_text_check = link_title_lower.replace("recruiter recently active", "")
-        if any(db in clean_text_check for db in DOMAIN_BLACKLIST):
+        if any(_has_term(clean_text_check, db) for db in DOMAIN_BLACKLIST):
             continue
 
         checked_count += 1
@@ -386,11 +351,11 @@ def process_jobs_on_page(query_url):
             print(f"[SKIP-7DAY-COMPANY-LIMIT] Already applied to '{comp}' in past 7 days.")
             continue
 
-        if any(sb in role_lower for sb in SENIOR_BLACKLIST):
+        if any(_has_term(role_lower, sb.strip()) for sb in SENIOR_BLACKLIST):
             record_seen_wf(href)
             if jid: record_seen_wf(jid)
             continue
-        if any(db in role_lower for db in DOMAIN_BLACKLIST) or any(db in comp_lower for db in DOMAIN_BLACKLIST):
+        if any(_has_term(role_lower, db) for db in DOMAIN_BLACKLIST):
             record_seen_wf(href)
             if jid: record_seen_wf(jid)
             continue
@@ -430,7 +395,7 @@ def process_jobs_on_page(query_url):
             ''')
             if sec_chk == "403":
                 print("  [BLOCKED] Wellfound /graphql returned HTTP 403 Security Check on Tab 3. Stopping cleanly without caching failures.")
-                return
+                return True
             record_seen_wf(href)
             if jid: record_seen_wf(jid)
             continue
@@ -446,7 +411,7 @@ def process_jobs_on_page(query_url):
             const btn = Array.from(document.querySelectorAll("button")).find(b => 
                 b.offsetWidth > 0 && ((b.innerText||"").trim() === "Apply" || (b.innerText||"").trim() === "Apply now")
             );
-            if (btn) btn.click();
+            if (btn) { btn.setAttribute('data-ja-apply', '1'); btn.click(); }
         })()
         ''')
         time.sleep(2.5)
@@ -482,120 +447,181 @@ def process_jobs_on_page(query_url):
             print("  -> Application modal did not open cleanly; skipping without permanent block.")
             continue
 
-        record_seen_wf(href)
-        if jid:
-            record_seen_wf(jid)
-
-        # Fill React-controlled inputs/textareas inside JobApplication-Modal and wait before Send
+        # Fill the JobApplication-Modal from __JA.answer (facts from config; favorable answers recorded in __JA.guessed)
         wf_fill_js = r'''
         (() => {
             const C = __CANDIDATE_JSON__;
             const m = document.querySelector('[data-test="JobApplication-Modal"]') || document.querySelector('.ReactModal__Content--after-open') || document;
             const nsTA = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
             const nsIn = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-            const note = C.summary;
+            const txt = el => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+            const labelOf = el => {
+                const l = txt(el.labels && el.labels[0]) || (el.getAttribute('aria-label') || '').trim();
+                if (l) return l;
+                for (let p = el.parentElement, i = 0; p && p !== m && i < 4; p = p.parentElement, i++) {
+                    const t = txt(p);
+                    if (t) return t.slice(0, 300);
+                }
+                return el.placeholder || '';
+            };
+            const optLabel = r => txt((r.id && m.querySelector('label[for="' + CSS.escape(r.id) + '"]')) || r.closest('label')) || (r.getAttribute('aria-label') || '').trim() || r.value || '';
+            const isReq = (el, q) => el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(q || '');
+            let needs = null;
+            const need = (el, q) => { if (!needs && isReq(el, q)) needs = q || 'unlabelled required field'; };
+            const set = (el, v, ns) => {
+                if (ns) ns.call(el, v); else el.value = v;
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+            };
             m.querySelectorAll("textarea").forEach(ta => {
-                if (!ta.value || !ta.value.trim()) {
-                    if (nsTA) nsTA.call(ta, note); else ta.value = note;
-                    ta.dispatchEvent(new Event("input", { bubbles: true }));
-                    ta.dispatchEvent(new Event("change", { bubbles: true }));
-                }
+                if (ta.value && ta.value.trim()) return;
+                const q = labelOf(ta);
+                // the note to the hiring manager gets the summary (as before); real questions go to __JA
+                const v = /note|hiring manager|cover letter|introduce yourself/i.test(q) || !q ? C.summary : __JA.answer(q, []);
+                if (v === null) { need(ta, q); return; }
+                set(ta, v, nsTA);
             });
-            m.querySelectorAll("input[type='text'], input[type='number']").forEach(inp => {
+            m.querySelectorAll("input[type='text'], input[type='number'], input[type='email'], input[type='tel'], input[type='url'], input:not([type])").forEach(inp => {
                 if (inp.offsetWidth > 0 && (!inp.value || !inp.value.trim())) {
-                    const q = (inp.closest('div, label')?.innerText || inp.placeholder || '').toLowerCase();
-                    let val = C.experience_years || '1';
-                    if (q.includes('github') || q.includes('portfolio')) val = C.github_url;
-                    else if (q.includes('linkedin')) val = C.linkedin_url;
-                    else if (q.includes('location') || q.includes('city')) val = C.city;
-                    else if (q.includes('salary') || q.includes('ctc')) val = C.expected_ctc_inr;
-                    else if (inp.type === 'text') val = 'Yes';
-                    if (nsIn) nsIn.call(inp, val); else inp.value = val;
-                    inp.dispatchEvent(new Event("input", { bubbles: true }));
-                    inp.dispatchEvent(new Event("change", { bubbles: true }));
+                    const q = labelOf(inp);
+                    const v = __JA.answer(q, [], inp.type === 'number' ? 'number' : undefined);
+                    if (v === null) { need(inp, q); return; }
+                    set(inp, v, nsIn);
                 }
             });
-            // Handle radio groups (select Yes / immediate availability if none selected)
+            // Radio groups: pick the radio whose own label equals the answer
             const radioNames = new Set();
             m.querySelectorAll("input[type='radio']").forEach(r => { if (r.name) radioNames.add(r.name); });
             radioNames.forEach(name => {
                 const group = Array.from(m.querySelectorAll(`input[type='radio'][name="${CSS.escape(name)}"]`));
-                if (!group.some(r => r.checked)) {
-                    const yes = group.find(r => /yes|immediate|true|1|agree/i.test((r.closest('label, div')?.innerText || r.value || '')));
-                    (yes || group[0])?.click();
+                if (group.some(r => r.checked)) return;
+                let box = group[0].parentElement;
+                while (box && box !== m && !group.every(r => box.contains(r))) box = box.parentElement;
+                const fs = group[0].closest('fieldset');
+                const labels = group.map(optLabel);
+                let q = fs ? txt(fs.querySelector('legend')) : '';
+                if (!q && box && box !== m) {
+                    // the options' own container holds only the option labels: the question is one level up
+                    const rest = labels.reduce((t, l) => t.replace(l, ''), txt(box)).trim();
+                    q = rest.length > 2 || !box.parentElement || box.parentElement === m ? txt(box) : txt(box.parentElement);
                 }
+                const a = __JA.answer(q, labels);
+                const target = a === null ? null : group[labels.indexOf(a)];
+                if (!target) { need(group[0], q); return; }
+                target.click();
             });
-            // Handle checkboxes (confirm/terms)
+            // Checkboxes: tick only when the answer to the label is Yes
             m.querySelectorAll("input[type='checkbox']").forEach(cb => {
-                if (!cb.checked && cb.offsetWidth > 0) cb.click();
+                if (cb.checked || cb.offsetWidth <= 0) return;
+                const q = optLabel(cb) || labelOf(cb);
+                const a = __JA.answer(q, ["Yes", "No"]);
+                if (a === "Yes") cb.click();
+                else if (a === null) need(cb, q);
             });
-            // Handle native select dropdowns
+            // Native select dropdowns
             m.querySelectorAll("select").forEach(sel => {
-                if ((!sel.value || sel.selectedIndex <= 0) && sel.options.length > 1) {
-                    sel.selectedIndex = 1;
-                    sel.dispatchEvent(new Event("change", { bubbles: true }));
-                }
+                if (sel.value && sel.selectedIndex > 0) return;
+                const opts = Array.from(sel.options);
+                const q = labelOf(sel);
+                const a = __JA.answer(q, opts.map(o => o.text.trim()));
+                const opt = a === null ? null : opts.find(o => o.text.trim() === a);
+                if (!opt) { need(sel, q); return; }
+                sel.value = opt.value;
+                sel.dispatchEvent(new Event("change", { bubbles: true }));
             });
+            return JSON.stringify({ ok: true, needs: needs, guessed: __JA.guessed });
         })()
         '''
-        run_js(wf_fill_js.replace("__CANDIDATE_JSON__", json.dumps(config.CANDIDATE)))
-        time.sleep(0.7)
-        run_js(r'''
-        (() => {
-            const sendBtn = Array.from(document.querySelectorAll("button")).find(b => 
-                b.offsetWidth > 0 && /send application|submit application|apply now/i.test((b.innerText||"").trim())
-            );
-            if (sendBtn && !sendBtn.disabled) sendBtn.click();
-        })()
-        ''')
-        time.sleep(3.5)
-        check_and_handle_otp()
-
-        # Verify confirmation
-        raw_verify = run_js(r'''
-        (() => {
-            const text = (document.body.innerText || "").toLowerCase();
-            const capReached = text.includes("maximum number of active applications") || text.includes("reached the maximum number");
-            const appliedBtn = Array.from(document.querySelectorAll("button")).some(b => 
-                b.offsetWidth > 0 && (b.innerText||"").trim().toLowerCase() === "applied"
-            );
-            const success = text.includes("your application to") || 
-                            text.includes("will be sent in a few minutes") ||
-                            text.includes("application sent") ||
-                            text.includes("application was sent") ||
-                            text.includes("undo ·") ||
-                            text.includes("your note has been sent") ||
-                            appliedBtn;
-            return JSON.stringify({ success: success, capReached: capReached });
-        })()
-        ''')
-
+        fill_raw = run_js(form_answers.ANSWER_JS + wf_fill_js.replace("__CANDIDATE_JSON__", json.dumps(config.CANDIDATE)))
         try:
-            vdict = json.loads(raw_verify)
-        except:
-            vdict = {}
+            fill = json.loads(fill_raw)
+        except Exception:
+            fill = {}
+        if not isinstance(fill, dict) or not fill.get('ok'):
+            print("  -> Form fill did not run (no result); skipping without permanent block.")
+            continue
+        guessed = fill.get('guessed') or []
+        if fill.get('needs'):
+            print(f"  [NEEDS-ANSWER] {fill['needs']}")
+            config.log_application(comp, role, href, 98.0, "needs_answer", "wellfound_direct_applied", note=str(fill['needs'])[:500])
+            record_seen_wf(href)
+            if jid: record_seen_wf(jid)
+            continue
+        time.sleep(0.7)
 
-        if vdict.get('capReached'):
-            print("\n🚨 [WELLFOUND CAP REACHED] 'Sorry, you\'ve reached the maximum number of active applications.' Exiting Wellfound to advance to other platforms.")
-            # Close dialog if open
-            run_js(r'''
+        config.begin_submit()
+        try:
+            send_raw = run_js(r'''
             (() => {
-                const cancelBtn = Array.from(document.querySelectorAll("button")).find(b => 
-                    (b.innerText||"").trim().toLowerCase() === "cancel" || (b.innerText||"").trim() === "✕" || (b.innerText||"").trim() === "×"
+                const PHRASES = ["your application to", "will be sent in a few minutes", "application sent", "application was sent", "your note has been sent"];
+                const before = (document.body.innerText || "").toLowerCase();
+                const sendBtn = Array.from(document.querySelectorAll("button")).find(b =>
+                    b.offsetWidth > 0 && /send application|submit application|apply now/i.test((b.innerText||"").trim())
                 );
-                if (cancelBtn) cancelBtn.click();
+                if (!sendBtn) return JSON.stringify({ r: "NO_BTN" });
+                if (sendBtn.disabled) return JSON.stringify({ r: "DISABLED" });
+                sendBtn.click();
+                return JSON.stringify({ r: "CLICKED", before: PHRASES.filter(p => before.includes(p)) });
             })()
             ''')
-            return True
+            try:
+                send = json.loads(send_raw)
+            except Exception:
+                send = {}
+            if not isinstance(send, dict) or send.get('r') != 'CLICKED':
+                print(f"  -> Send button not clicked ({send.get('r') if isinstance(send, dict) else send_raw!r}); skipping without permanent block.")
+                continue
+            time.sleep(3.5)
+            check_and_handle_otp()
 
-        if vdict.get('success'):
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            row = [today_str, comp, role, href, 98.0, "applied", "wellfound_direct_applied"]
-            if append_csv(row):
-                applied, today_wf, total, _ = get_stats()
-                print(f"  >>> SUCCESS: [{comp} - {role}] LOGGED in applied.csv! Cumulative: {total} / {TARGET_TOTAL} | WF Today: {today_wf} / {MAX_WELLFOUND_TODAY} <<<")
-        else:
-            print("  -> Application verification was inconclusive. Skipping log.")
+            # Success = modal closed AND new confirmation (phrase not on the page before, or this job's Apply button now says Applied)
+            raw_verify = run_js(r'''
+            (() => {
+                const PHRASES = ["your application to", "will be sent in a few minutes", "application sent", "application was sent", "your note has been sent"];
+                const text = (document.body.innerText || "").toLowerCase();
+                const capReached = text.includes("maximum number of active applications") || text.includes("reached the maximum number");
+                const m = document.querySelector('[data-test="JobApplication-Modal"]') || document.querySelector('.ReactModal__Content--after-open');
+                const modalOpen = !!(m && m.offsetWidth > 0 && (m.innerText || "").trim().length >= 20);
+                const own = document.querySelector('[data-ja-apply]');
+                const ownApplied = !!own && (own.innerText || "").trim().toLowerCase() === "applied";
+                return JSON.stringify({ phrases: PHRASES.filter(p => text.includes(p)), ownApplied: ownApplied, modalOpen: modalOpen, capReached: capReached });
+            })()
+            ''')
+
+            try:
+                vdict = json.loads(raw_verify)
+            except:
+                vdict = {}
+            if not isinstance(vdict, dict):
+                vdict = {}
+
+            if vdict.get('capReached'):
+                print("\n🚨 [WELLFOUND CAP REACHED] 'Sorry, you\'ve reached the maximum number of active applications.' Exiting Wellfound to advance to other platforms.")
+                # Close dialog if open
+                run_js(r'''
+                (() => {
+                    const cancelBtn = Array.from(document.querySelectorAll("button")).find(b => 
+                        (b.innerText||"").trim().toLowerCase() === "cancel" || (b.innerText||"").trim() === "✕" || (b.innerText||"").trim() === "×"
+                    );
+                    if (cancelBtn) cancelBtn.click();
+                })()
+                ''')
+                return True
+
+            new_phrase = [p for p in vdict.get('phrases') or [] if p not in (send.get('before') or [])]
+            if not vdict.get('modalOpen') and (new_phrase or vdict.get('ownApplied')):
+                if config.log_application(comp, role, href, 98.0, "applied", "wellfound_direct_applied", note="; ".join(guessed)[:500]):
+                    applied, today_wf, total, _ = get_stats()
+                    print(f"  >>> SUCCESS: [{comp} - {role}] LOGGED in applied.csv! Cumulative: {total} / {TARGET_TOTAL} | WF Today: {today_wf} / {MAX_WELLFOUND_TODAY} <<<")
+            elif not raw_verify:
+                print("  -> Could not read the page after Send; not logging (will not retry this job).")
+            else:
+                print(f"  -> Application not confirmed (modalOpen={vdict.get('modalOpen')}, new phrases={new_phrase}). Skipping log.")
+            # Send was clicked: never retry this job automatically
+            record_seen_wf(href)
+            if jid: record_seen_wf(jid)
+        finally:
+            config.end_submit()
 
         time.sleep(2.0)
 
@@ -613,7 +639,8 @@ def main():
     now_ts = time.time()
     active_queries = [q for q in QUERIES if now_ts - cooldowns.get(q, 0) > 2700]
     if not active_queries:
-        active_queries = list(QUERIES)
+        print("All Wellfound queries are cooling down; exiting.")
+        return
     print(f"Active uncooled Wellfound queries: {len(active_queries)} / {len(QUERIES)}")
 
     for q in active_queries:

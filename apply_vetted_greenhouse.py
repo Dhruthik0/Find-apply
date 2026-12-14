@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from experience_filter import is_valid_fresher_job
 import chrome_tab_manager
 import config
+import form_answers
 
 APPLIED_CSV = config.APPLIED_CSV
 CANONICAL_CSV = config.CANONICAL_CSV
@@ -18,32 +19,23 @@ TARGET_TOTAL = config.TARGET_TOTAL
 MAX_GH_TODAY = 250
 C = config.CANDIDATE
 
-def load_failed_gh():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE, 'r', encoding='utf-8') as f:
-                return set(json.load(f))
-        except Exception:
-            pass
-    return set()
-
-FAILED_GH_JOBS = load_failed_gh()
+FAILED_GH_JOBS = config.load_failed(FAILED_FILE)
 
 def record_failed_gh(val):
-    if val:
-        FAILED_GH_JOBS.add(val)
-        try:
-            with open(FAILED_FILE, 'w', encoding='utf-8') as f:
-                json.dump(list(FAILED_GH_JOBS), f)
-        except Exception:
-            pass
+    config.record_failed(FAILED_FILE, val)
 
-PDF_B64 = ""
-if os.path.exists(RESUME_PATH):
-    with open(RESUME_PATH, 'rb') as f:
-        PDF_B64 = base64.b64encode(f.read()).decode('utf-8')
-else:
-    print(f"[Greenhouse] Warning: resume not found at {RESUME_PATH}")
+SOURCE = "greenhouse_direct_applied"
+SUCCESS_PHRASES = ['application submitted', 'application has been received', 'thank you for applying',
+                   'thanks for applying', 'thanks for taking the time', 'application received', 'successfully submitted']
+
+# --- Fill/verify helpers (same block in each ATS runner) -----------------------------------
+# __JA.answer (form_answers) answers every question from config facts. The helpers below use only
+# var/function so the snippet can be injected into the same page repeatedly.
+from form_answers import JA_JS, resume_b64, any_resume_exists, parse_json, step, confirmed
+
+PHRASES_JS = r'''(() => { const t = ((document.body.innerText || '') + ' ' + document.title).toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' '); return __P__.filter(p => t.includes(p)); })()'''.replace('__P__', json.dumps(SUCCESS_PHRASES))
+
+# -------------------------------------------------------------------------------------------
 
 def run_js(code):
     return chrome_tab_manager.run_tab_js(6, code)
@@ -78,13 +70,21 @@ def get_stats():
                         pass
     return applied, gh_today, total, recent_companies
 
-def apply_job(company, title, url):
+def needs_answer(company, title, queue_url, score, q):
+    print(f"[NEEDS-ANSWER] No truthful answer for required question: {q}")
+    config.log_application(company, title, queue_url, score, "needs_answer", SOURCE, note=q)
+    record_failed_gh(queue_url)
+    return False
+
+def apply_job(company, title, url, score=98.0):
+    queue_url = url.rstrip('/')  # results are always recorded under the queue URL (url may be rewritten below)
+    guessed = []
     # Strict fresher validation (0 or 1 year experience ONLY)
     is_fresher, reason = is_valid_fresher_job(title, "", url, company_name=company)
     if not is_fresher:
         print(f"[REJECT-NON-FRESHER] [{company}] {title}: {reason}")
+        record_failed_gh(queue_url)
         return False
-
     applied, gh_today, total, recent_companies = get_stats()
     comp_clean = re.sub(r'[^a-z0-9]', '', company.lower().strip())
     if comp_clean and comp_clean not in GENERIC_COMPANIES and comp_clean in recent_companies:
@@ -98,6 +98,11 @@ def apply_job(company, title, url):
 
     if gh_today >= MAX_GH_TODAY:
         print(f"[CAP] Greenhouse daily limit ({MAX_GH_TODAY}) reached!")
+        return False
+
+    pdf_b64 = resume_b64(title)
+    if not pdf_b64:
+        print(f"[SKIP] Resume for '{title}' is missing or empty: {config.resume_for(title)[1]}")
         return False
 
     print(f"\n==========================================")
@@ -146,19 +151,24 @@ def apply_job(company, title, url):
     ''')
     if has_captcha == "CAPTCHA":
         print("[CAPTCHA] Interactive captcha detected! Skipping immediately per user mandate.")
+        record_failed_gh(queue_url)
         return False
 
     page_status = run_js('''
     (() => {
         const text = (document.body.innerText || "").toLowerCase();
-        if (text.includes("the page you were looking for doesn't exist") || text.includes("page not found") || text.includes("404")) return "NOT_FOUND";
+        if (/\b404\b|not found/i.test(document.title) || text.includes("the page you were looking for doesn't exist") || text.includes("page not found")) return "NOT_FOUND";
         if (text.includes("no longer open") || text.includes("has been closed") || text.includes("no longer accepting applications")) return "CLOSED";
         if (!document.querySelector("form, #application_form, #first_name, input[type='file']")) return "NO_FORM";
         return "OK";
     })()
     ''')
+    if not page_status:
+        print("[SKIP] Page check timed out (transient). Skipping for now.")
+        return False
     if page_status in ["NOT_FOUND", "CLOSED", "NO_FORM"]:
         print(f"[{page_status}] Job form unavailable. Skipping immediately.")
+        record_failed_gh(queue_url)
         return False
 
     # 1. Fill basic text and links
@@ -209,38 +219,13 @@ def apply_job(company, title, url):
             }}
         }});
 
-        // Scan all text inputs
-        document.querySelectorAll("input[type=text], input[type=url], input[type=number], textarea").forEach(inp => {{
+        // All text inputs: answered from config facts via __JA (never overwrite a filled field)
+        document.querySelectorAll("textarea, input:not([type=file]):not([type=checkbox]):not([type=radio]):not([type=hidden]):not([type=submit]):not([type=button])").forEach(inp => {{
             if (inp.closest("header, nav, [class*='search'], [id*='search']") || ["first_name", "last_name", "email", "phone", "country", "candidate-location"].includes(inp.id) || inp.getAttribute("role") === "combobox" || inp.classList.contains("select__input")) return;
-            const lblId = inp.getAttribute("aria-labelledby");
-            const lblEl = lblId ? document.getElementById(lblId) : null;
-            const lbl = (lblEl?.innerText || inp.closest("label")?.innerText || inp.closest(".field, div")?.innerText || "").toLowerCase();
-
-            if (lbl.includes("preferred name")) setVal(inp, {json.dumps(C['preferred_name'])});
-            else if (lbl.includes("linkedin")) setVal(inp, {json.dumps(C['linkedin_url'])});
-            else if (lbl.includes("github") || lbl.includes("portfolio") || lbl.includes("website") || lbl.includes("other website")) setVal(inp, {json.dumps(C['github_url'])});
-            else if (lbl.includes("ctc") || lbl.includes("salary") || lbl.includes("compensation")) setVal(inp, {json.dumps(C['expected_ctc_inr'])});
-            else if (lbl.includes("notice") || lbl.includes("start date") || lbl.includes("earliest") || lbl.includes("available to start")) setVal(inp, {json.dumps(C['notice_period_text'])});
-            else if (lbl.includes("employer") || lbl.includes("company")) setVal(inp, {json.dumps(C['current_company'])});
-            else if (lbl.includes("title") || lbl.includes("role") || lbl.includes("position")) setVal(inp, {json.dumps(C['current_title'])});
-            else if (lbl.includes("hear about") || lbl.includes("source")) setVal(inp, {json.dumps(C['referral_source'])});
-            else if (lbl.includes("coding agent") || lbl.includes("agent") || lbl.includes("llm") || lbl.includes("ai tool")) setVal(inp, {json.dumps(C['ai_tools_answer'])});
-            else if (lbl.includes("excite") || lbl.includes("why do you want") || lbl.includes("why are you interested") || lbl.includes("why join")) setVal(inp, {json.dumps(C['why_join_answer'])});
-            else if (inp.tagName.toLowerCase() === "textarea" || inp.required || lbl.includes("*")) {{
-                if (inp.type === "number" || lbl.includes("years") || lbl.includes("how many") || lbl.includes("gpa")) {{
-                    setVal(inp, {json.dumps(C['experience_years'])});
-                }} else {{
-                    setVal(inp, {json.dumps(C['summary'])});
-                }}
-            }}
-        }});
-
-        // Catch any remaining empty required inputs/textareas
-        document.querySelectorAll("textarea, input:not([type=file]):not([type=checkbox]):not([type=radio]):not([type=hidden])").forEach(inp => {{
-            if (inp.closest("header, nav, [class*='search'], [id*='search']") || ["first_name", "last_name", "email", "phone", "country", "candidate-location"].includes(inp.id) || inp.getAttribute("role") === "combobox" || inp.classList.contains("select__input")) return;
+            if (inp.value && inp.value.trim()) return;
             const iid = (inp.id || "").toLowerCase();
             const iname = (inp.name || "").toLowerCase();
-            if (iid.includes("year") || iname.includes("year")) {{
+            if (!/exp/.test(iid + iname) && (iid.includes("year") || iname.includes("year"))) {{
                 setVal(inp, (iid.includes("start") || iname.includes("start")) ? {json.dumps(C['graduation_start_year'])} : {json.dumps(C['graduation_year'])});
                 return;
             }}
@@ -248,56 +233,35 @@ def apply_job(company, title, url):
                 setVal(inp, (iid.includes("start") || iname.includes("start")) ? {json.dumps(C['graduation_start_month'])} : {json.dumps(C['graduation_end_month'])});
                 return;
             }}
-            if (!inp.value || inp.value.trim() === "") {{
-                const pText = inp.closest(".field, div")?.innerText || "";
-                const req = inp.required || inp.getAttribute("aria-required") === "true" || pText.includes("*");
-                if (req) {{
-                    if (inp.type === "number" || pText.toLowerCase().includes("years") || pText.toLowerCase().includes("experience")) {{
-                        setVal(inp, "1");
-                    }} else {{
-                        setVal(inp, "Experienced in Full Stack development, Python, React, TypeScript, and AI systems. Available immediately.");
-                    }}
-                }}
-            }}
+            const lblId = inp.getAttribute("aria-labelledby");
+            const lblEl = lblId ? document.getElementById(lblId) : null;
+            const lbl = (lblEl?.innerText || __lbl(inp) || inp.closest(".field, div")?.innerText || "").trim();
+            const a = __ans(lbl, [], inp.type === "number" ? "number" : "", __req(inp, lbl));
+            if (a !== null) setVal(inp, a);
         }});
 
         // Native <select> elements
         document.querySelectorAll("select").forEach(sel => {{
-            if (sel.options.length <= 1) return;
-            const pText = (sel.closest(".field, label, div")?.innerText || "").toLowerCase();
-            let chosenIdx = 1;
-            if (pText.includes("right to work") || pText.includes("authorized") || pText.includes("eligible")) {{
-                const yesIdx = Array.from(sel.options).findIndex(o => /^yes/i.test(o.text.trim()));
-                if (yesIdx > 0) chosenIdx = yesIdx;
-            }} else if (pText.includes("sponsor") || pText.includes("visa") || pText.includes("disability") || pText.includes("hispanic") || pText.includes("veteran")) {{
-                const noIdx = Array.from(sel.options).findIndex(o => /^no/i.test(o.text.trim()) || /not a/i.test(o.text.trim()));
-                if (noIdx > 0) chosenIdx = noIdx;
-            }} else if (pText.includes("year") || pText.includes("experience")) {{
-                const expIdx = Array.from(sel.options).findIndex(o => /1|0-1|1-2|entry|junior|fresher/i.test(o.text.trim()));
-                if (expIdx > 0) chosenIdx = expIdx;
-            }} else if (pText.includes("gender")) {{
-                const mIdx = Array.from(sel.options).findIndex(o => /^male/i.test(o.text.trim()));
-                if (mIdx > 0) chosenIdx = mIdx;
-            }}
-            sel.selectedIndex = chosenIdx;
-            sel.dispatchEvent(new Event("change", {{ bubbles: true }}));
-            sel.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            __select(sel, __lbl(sel) || sel.closest(".field, label, div")?.innerText || "");
         }});
 
-        // Checkboxes
-        document.querySelectorAll("input[type=checkbox]").forEach(cb => {{
-            if (!cb.checked) {{
-                cb.click();
-                cb.checked = true;
-                cb.dispatchEvent(new Event("change", {{ bubbles: true }}));
-            }}
+        // Checkboxes: grouped by name; tick only what __JA answers (consents yes, marketing no, ...)
+        __groups("input[type=checkbox]").forEach(list => {{
+            const fs = list[0].closest("fieldset");
+            __checks(list, (fs?.querySelector("legend")?.innerText || (list.length > 1 ? fs?.innerText : "") || "").trim());
+        }});
+
+        // Radio groups
+        __groups("input[type=radio]").forEach(grp => {{
+            const fs = grp[0].closest("fieldset, .field");
+            __radio(grp, (fs?.querySelector("legend")?.innerText || fs?.innerText || "").trim());
         }});
 
         // Resume file
         const fileInp = document.getElementById("resume") || document.querySelector("input[type=file]");
         if (fileInp && (!fileInp.files || fileInp.files.length === 0)) {{
             try {{
-                const byteCharacters = atob("{PDF_B64}");
+                const byteCharacters = atob("{pdf_b64}");
                 const byteNumbers = new Array(byteCharacters.length);
                 for (let i = 0; i < byteCharacters.length; i++) {{
                     byteNumbers[i] = byteCharacters.charCodeAt(i);
@@ -315,16 +279,18 @@ def apply_job(company, title, url):
 
         // Cover Letter file & text
         const clInp = document.getElementById("cover_letter") || document.querySelector("input[id*='cover_letter']");
-        if (clInp && (!clInp.files || clInp.files.length === 0)) {{
+        // Only when required, and labelled as what it is (your resume): there is no separate cover-letter file.
+        const __isReq = el => !!el && (el.required || el.getAttribute('aria-required') === 'true' || /[*]/.test((el.closest('.field, fieldset, div') || {{}}).innerText || ''));
+        if (clInp && __isReq(clInp) && (!clInp.files || clInp.files.length === 0)) {{
             try {{
-                const byteCharacters = atob("{PDF_B64}");
+                const byteCharacters = atob("{pdf_b64}");
                 const byteNumbers = new Array(byteCharacters.length);
                 for (let i = 0; i < byteCharacters.length; i++) {{
                     byteNumbers[i] = byteCharacters.charCodeAt(i);
                 }}
                 const byteArray = new Uint8Array(byteNumbers);
                 const blob = new Blob([byteArray], {{ type: "application/pdf" }});
-                const file = new File([blob], {json.dumps(C['cover_letter_upload_name'])}, {{ type: "application/pdf" }});
+                const file = new File([blob], {json.dumps(C['resume_upload_name'])}, {{ type: "application/pdf" }});
                 const container = new DataTransfer();
                 container.items.add(file);
                 clInp.files = container.files;
@@ -333,18 +299,18 @@ def apply_job(company, title, url):
             }} catch(e) {{}}
         }}
 
-        // Any other file inputs (e.g. transcript)
+        // Any other REQUIRED file inputs (e.g. transcript): upload the resume, named as the resume
         document.querySelectorAll("input[type=file]").forEach(finp => {{
-            if (!finp.files || finp.files.length === 0) {{
+            if (__isReq(finp) && (!finp.files || finp.files.length === 0)) {{
                 try {{
-                    const byteCharacters = atob("{PDF_B64}");
+                    const byteCharacters = atob("{pdf_b64}");
                     const byteNumbers = new Array(byteCharacters.length);
                     for (let i = 0; i < byteCharacters.length; i++) {{
                         byteNumbers[i] = byteCharacters.charCodeAt(i);
                     }}
                     const byteArray = new Uint8Array(byteNumbers);
                     const blob = new Blob([byteArray], {{ type: "application/pdf" }});
-                    const file = new File([blob], {json.dumps(C['transcript_upload_name'])}, {{ type: "application/pdf" }});
+                    const file = new File([blob], {json.dumps(C['resume_upload_name'])}, {{ type: "application/pdf" }});
                     const container = new DataTransfer();
                     container.items.add(file);
                     finp.files = container.files;
@@ -353,13 +319,15 @@ def apply_job(company, title, url):
                 }} catch(e) {{}}
             }}
         }});
-        return "BASIC_DONE";
+        return __result("BASIC_DONE");
     }})()
     '''
-    run_js(fill_basic)
+    q = step(run_js(JA_JS + fill_basic), guessed)
+    if q:
+        return needs_answer(company, title, queue_url, score, q)
     time.sleep(1.0)
 
-    # 2. Country India
+    # 2. Country (from config)
     run_js('''
     (() => {
         const cInp = document.getElementById("country");
@@ -372,20 +340,19 @@ def apply_job(company, title, url):
             }
             cInp.focus();
             const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-            if (nativeSetter) nativeSetter.call(cInp, "India");
-            else cInp.value = "India";
+            if (nativeSetter) nativeSetter.call(cInp, __COUNTRY__);
+            else cInp.value = __COUNTRY__;
             cInp.dispatchEvent(new Event("input", { bubbles: true }));
             cInp.dispatchEvent(new Event("change", { bubbles: true }));
         }
     })()
-    ''')
+    '''.replace("__COUNTRY__", json.dumps(C['country'])))
     time.sleep(1.0)
     run_js('''
     (() => {
         const listbox = document.getElementById("react-select-country-listbox") || document.querySelector(".select__menu");
         const opts = listbox ? Array.from(listbox.querySelectorAll('.select__option, [role="option"]')) : Array.from(document.querySelectorAll('div[id*="country-option"]'));
-        const opt = opts.find(o => o.innerText.includes("+91") || (o.innerText.startsWith("India") && !o.innerText.includes("Ocean"))) ||
-                    document.getElementById("react-select-country-option-101");
+        const opt = opts.find(o => o.innerText.includes(__CODE__) || (o.innerText.startsWith(__COUNTRY__) && !o.innerText.includes("Ocean")));
         if (opt) {
             opt.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true, cancelable: true }));
             opt.dispatchEvent(new MouseEvent("mouseup", { button: 0, bubbles: true, cancelable: true }));
@@ -398,16 +365,18 @@ def apply_job(company, title, url):
         const cInp = document.getElementById("country");
         if (cInp) cInp.blur();
     })()
-    ''')
+    '''.replace("__COUNTRY__", json.dumps(C['country'])).replace("__CODE__", json.dumps(C['phone_country_code'])))
     time.sleep(1.0)
 
-    # 3. Phone
+    # 3. Phone (native setter so React sees the value)
     run_js(f'''
     (() => {{
         const p = document.getElementById("phone");
         if (p) {{
             p.focus();
-            p.value = {json.dumps(C['phone'])};
+            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+            if (nativeSetter) nativeSetter.call(p, {json.dumps(C['phone'])});
+            else p.value = {json.dumps(C['phone'])};
             p.dispatchEvent(new Event("input", {{ bubbles: true }}));
             p.dispatchEvent(new Event("change", {{ bubbles: true }}));
             p.blur();
@@ -416,7 +385,7 @@ def apply_job(company, title, url):
     ''')
     time.sleep(1.0)
 
-    # 4. Location (City)
+    # 4. Location (City, from config)
     run_js('''
     (() => {
         const lInp = document.getElementById("candidate-location");
@@ -429,19 +398,19 @@ def apply_job(company, title, url):
             }
             lInp.focus();
             const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-            if (nativeSetter) nativeSetter.call(lInp, "Bengaluru");
-            else lInp.value = "Bengaluru";
+            if (nativeSetter) nativeSetter.call(lInp, __CITY__);
+            else lInp.value = __CITY__;
             lInp.dispatchEvent(new Event("input", { bubbles: true }));
             lInp.dispatchEvent(new Event("change", { bubbles: true }));
         }
     })()
-    ''')
+    '''.replace("__CITY__", json.dumps(C['city'])))
     time.sleep(2.0)
     run_js('''
     (() => {
         const listbox = document.getElementById("react-select-candidate-location-listbox") || document.querySelector(".select__menu");
         const opts = listbox ? Array.from(listbox.querySelectorAll('.select__option, [role="option"]')) : Array.from(document.querySelectorAll('div[id*="candidate-location-option"]'));
-        const opt = opts.find(o => o.innerText.includes("Bengaluru")) || opts[0];
+        const opt = opts.find(o => o.innerText.includes(__CITY__)) || opts[0];
         if (opt) {
             opt.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true, cancelable: true }));
             opt.dispatchEvent(new MouseEvent("mouseup", { button: 0, bubbles: true, cancelable: true }));
@@ -456,7 +425,7 @@ def apply_job(company, title, url):
         const lInp = document.getElementById("candidate-location");
         if (lInp) lInp.blur();
     })()
-    ''')
+    '''.replace("__CITY__", json.dumps(C['city'])))
     time.sleep(1.0)
 
     # 5. Dropdowns
@@ -488,83 +457,18 @@ def apply_job(company, title, url):
             break
 
         for d in dropdowns:
-            lbl = d.get('label', '').lower()
+            lbl = d.get('label', '')
             fid = d.get('id')
             if not fid or fid == "iti-0__search-input": continue
-
-            target_pref = "no"
-            if any(w in lbl for w in ["connect with us", "how did you hear", "source", "referral", "hear about", "learn about"]):
-                target_pref = "linkedin"
-            elif any(w in lbl for w in ["sponsorship", "sponsor", "visa status", "require visa", "need visa", "need sponsorship"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["right to work", "authorized to work", "eligible to work", "legal right", "legally authorized", "authorized in the stated", "authorized to work in", "authorized", "authorised", "legally authorised", "authorised to work", "authorisation", "authorization", "work authorization", "authorized to work in the country"]):
-                target_pref = "yes"
-            elif any(w in lbl for w in ["government", "official", "political", "public sector", "bribe", "corruption", "foreign official"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["non-compet", "non compet", "non-solicit", "non solicit"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["programming skill", "coding skill", "proficiency", "proficient", "skill in", "familiar with", "knowledge of", "hands-on", "fluent", "english", "speak english", "language", "legal name", "full legal name"]):
-                target_pref = "yes"
-            elif any(w in lbl for w in ["which of our office", "which office", "office prefer", "preferred office", "office location", "work location", "prefer to work from"]):
-                target_pref = "bengaluru"
-            elif any(w in lbl for w in ["type of intern", "intern role", "discipline", "area of interest"]):
-                target_pref = "software"
-            elif any(w in lbl for w in ["consent", "agree", "acknowledg", "read and understand", "understand and agree", "understand", "privacy", "policy", "terms", "confirm", "certify", "declaration", "declare", "bangalore", "bengaluru", "onsite", "travel", "hybrid", "relocate", "relocation", "comfortable", "okay to work", "open to", "in person", " office", "work from office", "available", "availability", "current student"]):
-                target_pref = "yes"
-            elif "pronoun" in lbl:
-                target_pref = "he"
-            elif any(w in lbl for w in ["disability", "handicap"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["veteran", "military", "armed force"]):
-                target_pref = "not a"
-            elif "hispanic" in lbl:
-                target_pref = "no"
-            elif any(w in lbl for w in ["race", "ethnic"]):
-                target_pref = "asian"
-            elif "gender" in lbl:
-                target_pref = "male"
-            elif any(w in lbl for w in ["sponsorship", "require sponsor", "visa status", "previously worked", "former employee", "export rule", "worked at", "employed at", "cuba", "iran", "north korea", "syria", "crimea", "sanction", "export control"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["government", "official", "political", "lawful permanent resident", "us citizen", "u.s. citizen", "permanent resident", "citizen or lawful"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["opt", "stem opt", "practical training"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["state", "province"]):
-                target_pref = "outside"
-            elif any(w in lbl for w in ["do you currently reside", "do you reside", "are you located in", "are you currently located", "are you living in", "currently reside in", "reside in", "living in"]):
-                target_pref = "no"
-            elif any(w in lbl for w in ["country", "nationality", "citizenship", "where are you currently based", "where are you based", "country of residence"]):
-                target_pref = "india"
-            elif any(w in lbl for w in ["type of engineering", "most excited", "first choice", "role preference"]):
-                target_pref = "software"
-            elif any(w in lbl for w in ["programming language", "languages"]):
-                target_pref = "python"
-            elif any(w in lbl for w in ["experience", "years of", "years of experience"]):
-                target_pref = "1"
-            elif any(w in lbl for w in ["graduate", "graduation", "grad year"]):
-                target_pref = "2026"
-            elif any(w in lbl for w in ["month"]):
-                target_pref = "august"
-            elif any(w in lbl for w in ["year"]) and "experience" not in lbl:
-                target_pref = "2026"
-            elif any(w in lbl for w in ["discipline", "major", "field of study"]):
-                target_pref = "computer"
-            elif any(w in lbl for w in ["school", "university", "college"]):
-                target_pref = "other"
-            elif any(w in lbl for w in ["notice", "earliest", "joining", "start"]):
-                target_pref = "immediate"
-            elif any(w in lbl for w in ["do you have", "have you", "are you", "will you"]) and any(w in lbl for w in ["degree", "bachelor", "master", "phd", "education"]):
-                target_pref = "yes"
-            elif any(w in lbl for w in ["education", "degree"]):
-                target_pref = "bachelor"
-    
-            print(f"Dropdown [{fid}] '{lbl[:35]}' -> target: {target_pref}")
+            low = lbl.lower()
+            # Country pickers: type the config country to filter the long list (not for yes/no questions)
+            search = C['country'] if re.search(r'\bcountry\b|nationality', low) and not re.match(r'(are|do|did|have|has|will|is|can|were)\b', low) else ""
             run_js(f'''
             (() => {{
                 if (document.activeElement && document.activeElement.tagName === "INPUT") {{
                     document.activeElement.blur();
                 }}
-                const inp = document.getElementById("{fid}");
+                const inp = document.getElementById({json.dumps(fid)});
                 const control = inp ? inp.closest('.select__control, [class*="control"]') : null;
                 if (control) {{
                     control.scrollIntoView({{ block: "center" }});
@@ -578,89 +482,44 @@ def apply_job(company, title, url):
                 }}
                 if (inp) {{
                     inp.focus();
-                    let searchVal = "";
-                    const pref = "{target_pref}".toLowerCase();
-                    if (pref === "india") searchVal = "India";
-    
+                    const searchVal = {json.dumps(search)};
                     if (searchVal) {{
                         try {{
                             const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
                             if (nativeSetter) nativeSetter.call(inp, searchVal);
                             else inp.value = searchVal;
                             inp.dispatchEvent(new Event("input", {{ bubbles: true }}));
-                            setTimeout(() => {{
-                                inp.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", keyCode: 13, which: 13, bubbles: true }}));
-                                inp.dispatchEvent(new KeyboardEvent("keyup", {{ key: "Enter", keyCode: 13, which: 13, bubbles: true }}));
-                            }}, 250);
                         }} catch(e) {{}}
                     }}
                 }}
             }})()
             ''')
             time.sleep(1.2)
-            run_js(f'''
+            res = run_js(JA_JS + f'''
             (() => {{
-                const inp = document.getElementById("{fid}");
+                const FID = {json.dumps(fid)};
+                const LABEL = {json.dumps(lbl)};
+                const inp = document.getElementById(FID);
                 const ariaControls = inp ? inp.getAttribute("aria-controls") : null;
                 const fieldEl = inp ? (inp.closest(".field, [class*='field']") || inp.closest(".select__control")?.parentElement) : null;
                 const listbox = (ariaControls ? document.getElementById(ariaControls) : null) ||
-                                document.getElementById("react-select-{fid}-listbox") || 
+                                document.getElementById("react-select-" + FID + "-listbox") ||
                                 (fieldEl ? fieldEl.querySelector(".select__menu, [class*='-menu']") : null) ||
                                 document.querySelector(".select__menu");
-                
+
                 let opts = [];
                 if (listbox) {{
                     opts = Array.from(listbox.querySelectorAll('.select__option, [role="option"], [class*="-option"]'));
                 }}
                 if (opts.length === 0) {{
-                    opts = Array.from(document.querySelectorAll('.select__menu .select__option, div[id*="{fid}-option"], [role="option"]'));
+                    opts = Array.from(document.querySelectorAll('.select__menu .select__option, div[id*=' + JSON.stringify(FID + "-option") + '], [role="option"]'));
                 }}
                 opts = opts.filter(o => {{
                     const t = (o.innerText || "").trim().toLowerCase();
-                    return t && !t.includes("no options") && !t.includes("select...") && !t.includes("choose...") && !t.includes("select an option") && !o.className.includes("iti") && !o.id.includes("iti");
+                    return t && !t.includes("no options") && !t.includes("select...") && !t.includes("choose...") && !t.includes("select an option") && !String(o.className).includes("iti") && !o.id.includes("iti");
                 }});
-    
-                let target = null;
-                const pref = "{target_pref}".toLowerCase();
-                if (pref === "yes") {{
-                    target = opts.find(o => /(yes|agree|consent|accept|acknowledge|confirm|allow|authorized|eligible|true)/i.test(o.innerText.trim()));
-                }} else if (pref === "no") {{
-                    target = opts.find(o => /(no|never|decline|not|disagree|refuse|none|neither|don't|do not|false)/i.test(o.innerText.trim()));
-                }} else if (pref === "india") {{
-                    target = opts.find(o => /india/i.test(o.innerText.trim())) ||
-                             opts.find(o => /(other|outside|international|rest of world|none)/i.test(o.innerText.trim()));
-                }} else if (pref === "bengaluru") {{
-                    target = opts.find(o => /(bengaluru|bangalore|india|remote|cambridge|bristol|london|any)/i.test(o.innerText.trim())) ||
-                             opts[0];
-                }} else if (pref === "asian") {{
-                    target = opts.find(o => /asian|south asian|indian|decline|choose not|two or more|prefer not/i.test(o.innerText.trim()));
-                }} else if (pref === "may" || pref === "august") {{
-                    target = opts.find(o => /^(08|8|aug|august)/i.test(o.innerText.trim())) ||
-                             opts.find(o => /aug/i.test(o.innerText.trim())) ||
-                             opts.find(o => /^(05|5|may)/i.test(o.innerText.trim())) ||
-                             opts.find(o => /may/i.test(o.innerText.trim())) ||
-                             opts[0];
-                }} else if (pref === "bachelor") {{
-                    target = opts.find(o => /(bachelor|undergraduate|b\.tech|b\.s|b\.e|degree)/i.test(o.innerText.trim())) ||
-                             opts.find(o => /other/i.test(o.innerText.trim())) ||
-                             opts[0];
-                }} else if (pref === "computer") {{
-                    target = opts.find(o => /(computer|information|software|tech|engineer|science)/i.test(o.innerText.trim())) ||
-                             opts.find(o => /(other|general|business)/i.test(o.innerText.trim())) ||
-                             opts[0];
-                }} else if (pref === "other") {{
-                    target = opts.find(o => /other|not listed|unknown/i.test(o.innerText.trim())) ||
-                             opts[0];
-                }} else if (pref === "1" || pref === "experience") {{
-                    target = opts.find(o => /^(0|1|0-1|1-2|0 - 1|1 - 2|less than|entry|junior|fresher)/i.test(o.innerText.trim())) ||
-                             opts.find(o => /(0-1|1-2|0 - 1|1 - 2|less than 1|1 year|entry)/i.test(o.innerText.trim())) ||
-                             opts[0];
-                }} else {{
-                    target = opts.find(o => o.innerText.trim().toLowerCase().startsWith(pref)) ||
-                             opts.find(o => o.innerText.trim().toLowerCase().includes(pref));
-                }}
-                if (!target && opts.length > 0) target = opts[0];
-    
+                const texts = opts.map(o => (o.innerText || "").trim());
+                const target = opts[texts.indexOf(__ans(LABEL, texts, "", inp ? __req(inp, LABEL) : LABEL.includes("*")))];
                 if (target) {{
                     const tRect = target.getBoundingClientRect();
                     const tInit = {{ bubbles: true, cancelable: true, view: window, button: 0, clientX: tRect.x + 10, clientY: tRect.y + 10 }};
@@ -671,17 +530,32 @@ def apply_job(company, title, url):
                     target.dispatchEvent(new MouseEvent("click", tInit));
                     target.click();
                 }} else if (inp) {{
-                    inp.dispatchEvent(new KeyboardEvent("keydown", {{ key: "ArrowDown", code: "ArrowDown", keyCode: 40, which: 40, bubbles: true }}));
-                    inp.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }}));
+                    inp.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true }}));
+                    inp.blur();
                 }}
+                return __result(target ? "PICKED: " + target.innerText.trim() : "NONE");
             }})()
             ''')
+            q = step(res, guessed)
+            print(f"Dropdown [{fid}] '{low[:35]}' -> {parse_json(res).get('action', res)}")
+            if q:
+                return needs_answer(company, title, queue_url, score, q)
             time.sleep(0.4)
-    
+
+    # Protected window: a SIGTERM waits until the result row is written
+    config.begin_submit()
+    try:
+        return submit_and_log(company, title, queue_url, score, guessed)
+    finally:
+        config.end_submit()
+
+
+def submit_and_log(company, title, queue_url, score, guessed):
     # 6. Click Submit
     print("Clicking Submit...")
-    run_js('''
+    sub = parse_json(run_js('''
     (() => {
+        const found = __PHRASES__;
         const btn = document.querySelector('.submit_button_container button, #submit_app, button[id*="submit"], button[data-qa="submit-button"]') ||
                     Array.from(document.querySelectorAll('button[type="submit"], input[type="submit"], button')).reverse().find(b => {
                         const t = (b.innerText || b.value || '').trim().toLowerCase();
@@ -691,8 +565,12 @@ def apply_job(company, title, url):
             btn.scrollIntoView({ behavior: "smooth", block: "center" });
             btn.click();
         }
+        return JSON.stringify({ clicked: !!btn, url: location.href, found: found });
     })()
-    ''')
+    '''.replace("__PHRASES__", PHRASES_JS)))
+    if not sub.get('clicked'):
+        print("[SKIP] Submit button not found / click not confirmed. Not logging.")
+        return False
     time.sleep(7.5)
 
     # 7. Check Confirmation or Security Code Prompt
@@ -706,42 +584,30 @@ def apply_job(company, title, url):
             .filter(e => !e.closest("header, nav, [class*='search'], [id*='search']"))
             .map(e => e.innerText.trim())
             .filter(t => t && !t.toLowerCase().includes("search for a topic"));
-        const isSuccess = url.includes('/confirmation') || 
-                          text.includes('thank you for your interest') || 
-                          text.includes('application submitted') || 
-                          text.includes('application has been received') ||
-                          text.includes('thank you for applying') ||
-                          text.includes('thanks for applying') ||
-                          text.includes('thanks for taking the time') ||
-                          text.includes('application received') ||
-                          text.includes('successfully submitted');
         return JSON.stringify({
             url: url,
             errors: errs,
-            isSuccess: isSuccess,
+            found: __PHRASES__,
             hasSecurityCode: hasSecurityCode,
             hasCodeInput: !!codeInput
         });
     })()
-    '''
-    raw = run_js(chk_js)
-    try:
-        data = json.loads(raw)
-    except:
-        data = {}
+    '''.replace("__PHRASES__", PHRASES_JS)
+    data = parse_json(run_js(chk_js))
+    success = confirmed(sub, data, ['/confirmation'])
 
-    if not data.get("isSuccess") and (data.get("hasSecurityCode") or data.get("hasCodeInput")):
+    if not success and (data.get("hasSecurityCode") or data.get("hasCodeInput")):
         print(f"🔒 Security Code required on page! Fetching OTP from Gmail...")
         time.sleep(5.0)
         from otp_helper import wait_for_otp
         otp = wait_for_otp(service_name=company, timeout_seconds=30)
         if not otp:
-            otp = wait_for_otp(service_name=None, timeout_seconds=20)
+            otp = wait_for_otp(service_name='greenhouse', timeout_seconds=20)
         if otp:
             print(f"🔑 Entering OTP {otp} into security code input...")
             run_js(f'''
             (() => {{
-                const otp = "{otp}".trim();
+                const otp = {json.dumps(str(otp))}.trim();
                 // Restore first_name if corrupted
                 const fn = document.getElementById('first_name');
                 if (fn && fn.value === otp) {{
@@ -794,39 +660,27 @@ def apply_job(company, title, url):
             }})()
             ''')
             time.sleep(7.0)
-            raw = run_js(chk_js)
-            try:
-                data = json.loads(raw)
-            except:
-                data = {}
+            data = parse_json(run_js(chk_js))
+            success = confirmed(sub, data, ['/confirmation'])
 
-    if data.get("isSuccess"):
-        today = datetime.now().strftime("%Y-%m-%d")
-        with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow([today, company, title, url, 98.0, "applied", "greenhouse_direct_applied"])
-        try:
-            with open(CANONICAL_CSV, 'a', encoding='utf-8', newline='') as f:
-                writer = csv.writer(f)
-                writer.writerow([today, company, title, url, 98.0, "applied", "greenhouse_direct_applied"])
-        except:
-            pass
+    if success:
+        config.log_application(company, title, queue_url, score, "applied", SOURCE, note="; ".join(guessed)[:500])
         applied, gh_today, total, _ = get_stats()
         print(f"\n>>> SUCCESS! Logged [{company} - {title}] to applied.csv! Cumulative Total: {total} / {TARGET_TOTAL} <<<\n")
         return True
     else:
-        print(f"[FAILED] Errors remaining: {data.get('errors')}")
-        record_failed_gh(url.rstrip('/'))
+        print(f"[FAILED] No new confirmation. Errors remaining: {data.get('errors')}")
+        if data:  # empty = run_js timed out (transient): retry another day
+            record_failed_gh(queue_url)
         return False
 
-if os.path.exists('/tmp/vetted_greenhouse_today.json'):
-    with open('/tmp/vetted_greenhouse_today.json', 'r', encoding='utf-8') as f:
-        VETTED_JOBS = json.load(f)
-else:
-    VETTED_JOBS = []
+VETTED_JOBS = config.load_json('/tmp/vetted_greenhouse_today.json', [])
 
 if __name__ == '__main__':
     print("=== Launching Vetted Greenhouse Batch Runner ===")
+    if not any_resume_exists():
+        print(f"[ABORT] No resume file found (checked {config.RESUME_PATH} and automation.resume_tracks). Add one and rerun.")
+        raise SystemExit(1)
     applied, gh_today, total, recent_companies = get_stats()
     print(f"Current Status: {total} / {TARGET_TOTAL} total applied | GH Today: {gh_today} / {MAX_GH_TODAY}")
     fresh_gh = []
@@ -850,6 +704,7 @@ if __name__ == '__main__':
         if comp_clean and comp_clean not in GENERIC_COMPANIES and comp_clean in recent_companies:
             print(f"[SKIP-7DAY-COMPANY-LIMIT] Already applied to '{j.get('company')}' in past 7 days.")
             continue
-        success = apply_job(j['company'], j['title'], j['url'])
+        score = j.get('score')
+        success = apply_job(j['company'], j['title'], j['url'], 98.0 if score in ('', None) else score)
         if success:
             time.sleep(2.0)

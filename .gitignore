@@ -20,6 +20,8 @@
 !chrome_tab_manager.py
 !experience_filter.py
 !otp_helper.py
+!form_answers.py
+!test_filters.py
 !harvest_ashby_and_greenhouse.py
 
 # Active platform runners

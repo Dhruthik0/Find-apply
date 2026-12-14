@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from experience_filter import is_valid_fresher_job, is_big_famous_company
 import chrome_tab_manager
 import config
+import form_answers
 
 RESUME_PATH = config.RESUME_PATH
 APPLIED_CSV = config.APPLIED_CSV
@@ -23,35 +24,26 @@ TAB_IDX = 8
 GENERIC_COMPANIES = {'confidential', 'companynameconfidential', 'techstartup', 'companyname', 'clientof', 'hiringfor'}
 C = config.CANDIDATE
 
-PDF_B64 = ""
-if os.path.exists(RESUME_PATH):
-    with open(RESUME_PATH, 'rb') as f:
-        PDF_B64 = base64.b64encode(f.read()).decode('utf-8')
-else:
-    print(f"[Workable] Warning: resume not found at {RESUME_PATH}")
+SOURCE = "workable_direct_applied"
+SUCCESS_PHRASES = ['application has been submitted', 'your application was sent', 'thank you for applying',
+                   "we've received your application", 'we have received your application', 'application received']
+
+# --- Fill/verify helpers (same block in each ATS runner) -----------------------------------
+# __JA.answer (form_answers) answers every question from config facts. The helpers below use only
+# var/function so the snippet can be injected into the same page repeatedly.
+from form_answers import JA_JS, resume_b64, any_resume_exists, parse_json, step, confirmed
+
+PHRASES_JS = r'''(() => { const t = ((document.body.innerText || '') + ' ' + document.title).toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' '); return __P__.filter(p => t.includes(p)); })()'''.replace('__P__', json.dumps(SUCCESS_PHRASES))
+
+# -------------------------------------------------------------------------------------------
 
 
-def load_failed():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE, 'r', encoding='utf-8') as f:
-                return set(json.load(f))
-        except Exception:
-            pass
-    return set()
-
-
-FAILED_JOBS = load_failed()
+FAILED_JOBS = config.load_failed(FAILED_FILE)
 
 
 def record_failed(val):
-    if val:
-        FAILED_JOBS.add(val)
-        try:
-            with open(FAILED_FILE, 'w', encoding='utf-8') as f:
-                json.dump(list(FAILED_JOBS), f)
-        except Exception:
-            pass
+    config.record_failed(FAILED_FILE, val)
+
 
 
 def run_js(js_code, timeout=25):
@@ -101,6 +93,13 @@ def process_job(job):
     apply_url = url if url.endswith('/apply') else f"{url}/apply/"
     base_url = re.sub(r'/apply/?$', '', url)
     shortcode = job.get('shortcode', '')
+    score = job.get('score')
+    score = 95.0 if score in ('', None) else score
+    guessed = []
+    pdf_b64 = resume_b64(title)
+    if not pdf_b64:
+        print(f"  [SKIP] Resume for '{title}' is missing or empty: {config.resume_for(title)[1]}")
+        return False
 
     print(f"\n==========================================")
     print(f"[{datetime.now().strftime('%H:%M:%S')}] Applying on Workable: [{company}] {title}")
@@ -125,12 +124,10 @@ def process_job(job):
         return JSON.stringify({ hasCaptcha, hasForm, already, snippet: text.slice(0, 4500) });
     })()
     ''')
-    try:
-        pstate = json.loads(chk)
-        if isinstance(pstate, str):
-            pstate = json.loads(pstate)
-    except Exception:
-        pstate = {}
+    pstate = parse_json(chk)
+    if not pstate:
+        print("  -> Page check timed out (transient). Skipping for now.")
+        return False
 
     if pstate.get('hasCaptcha'):
         print(f"  [CAPTCHA] Bot check detected on {apply_url}. Skipping immediately.")
@@ -147,14 +144,16 @@ def process_job(job):
         return False
 
     jd_text = pstate.get('snippet', '')
-    if jd_text:
-        jd_ok, jd_reason = is_valid_fresher_job(title, "", base_url, "", body_text=jd_text, company_name=company)
-        if not jd_ok:
-            print(f"  [SKIP-WORKABLE-JD] [{company}] {title}: {jd_reason}")
-            record_failed(base_url)
-            if shortcode:
-                record_failed(shortcode)
-            return False
+    if not jd_text:
+        print(f"  [SKIP] No page text to filter on for [{company}] {title}. Skipping for now.")
+        return False
+    jd_ok, jd_reason = is_valid_fresher_job(title, "", base_url, "", body_text=jd_text, company_name=company)
+    if not jd_ok:
+        print(f"  [SKIP-WORKABLE-JD] [{company}] {title}: {jd_reason}")
+        record_failed(base_url)
+        if shortcode:
+            record_failed(shortcode)
+        return False
 
     fill_js = f'''
     (() => {{
@@ -190,7 +189,7 @@ def process_job(job):
 
         // Attach Resume PDF to required or resume file inputs
         try {{
-            const byteCharacters = atob("{PDF_B64}");
+            const byteCharacters = atob("{pdf_b64}");
             const byteNumbers = new Array(byteCharacters.length);
             for (let i = 0; i < byteCharacters.length; i++) byteNumbers[i] = byteCharacters.charCodeAt(i);
             const blob = new Blob([new Uint8Array(byteNumbers)], {{ type: "application/pdf" }});
@@ -208,66 +207,51 @@ def process_job(job):
         }} catch(e) {{}}
 
         // Custom text/number/url fields & QA_*/CA_* questions (walk up ancestors to locate label)
+        function ctxOf(el) {{
+            let p = el.parentElement;
+            let ctx = __lbl(el) || el.placeholder || "";
+            for (let k = 0; k < 5 && p && !__lbl(el); k++) {{
+                const t = (p.innerText || "").trim();
+                if (t.length > 8 && t.length < 350) {{ ctx = t; break; }}
+                p = p.parentElement;
+            }}
+            return ctx;
+        }}
         document.querySelectorAll("input[type='text'], input[type='url'], input[type='number'], textarea").forEach(inp => {{
             if (inp.value && inp.value.trim()) return;
             if (inp.getAttribute("role") === "combobox") return;
             const id = (inp.id || "").toLowerCase();
             if (["firstname","lastname","email","address","city","postcode","country","headline","summary","cover_letter"].includes(id)) return;
-            let p = inp.parentElement;
-            let ctx = inp.placeholder || "";
-            for (let k = 0; k < 5 && p; k++) {{
-                const t = (p.innerText || "").trim();
-                if (t.length > 8 && t.length < 350) {{ ctx = t; break; }}
-                p = p.parentElement;
-            }}
-            ctx = ctx.toLowerCase();
-            if (ctx.includes("linkedin")) setVal(inp, {json.dumps(C['linkedin_url'])});
-            else if (ctx.includes("github") || ctx.includes("portfolio") || ctx.includes("website") || inp.type === "url") setVal(inp, {json.dumps(C['github_url'])});
-            else if (ctx.includes("city") || ctx.includes("residence") || ctx.includes("location") || ctx.includes("country")) setVal(inp, {json.dumps(C['location'])});
-            else if (ctx.includes("current salary") || ctx.includes("current ctc")) setVal(inp, {json.dumps(C['current_ctc_inr'])});
-            else if (ctx.includes("salary") || ctx.includes("ctc") || ctx.includes("compensation")) setVal(inp, {json.dumps(C['expected_ctc_inr'])});
-            else if (ctx.includes("experience") || ctx.includes("years") || inp.type === "number") setVal(inp, {json.dumps(C['experience_years'])});
-            else if (ctx.includes("notice")) setVal(inp, {json.dumps(C['notice_period_text'])});
-            else if (inp.required) setVal(inp, "Yes");
+            const ctx = ctxOf(inp);
+            const a = (inp.type === "url" && !/linkedin/i.test(ctx)) ? {json.dumps(C['github_url'])}
+                    : __ans(ctx, [], inp.type === "number" ? "number" : "", __req(inp, ctx));
+            if (a !== null) setVal(inp, a);
         }});
 
-        // Radio groups
-        const rNames = new Set();
-        document.querySelectorAll("input[type='radio']").forEach(r => {{ if (r.name) rNames.add(r.name); }});
-        rNames.forEach(name => {{
-            const grp = Array.from(document.querySelectorAll(`input[type='radio'][name="${{CSS.escape(name)}}"]`));
-            if (!grp.some(r => r.checked)) {{
-                const qText = (grp[0].closest("div[role='group'], fieldset, section, div")?.innerText || "").toLowerCase();
-                let pick = null;
-                if (qText.includes("sponsor") || qText.includes("visa") || qText.includes("require work authorization")) {{
-                    pick = grp.find(r => /^no\b/i.test((r.closest("label")?.innerText || r.value || "").trim()));
-                }} else if (qText.includes("gender") || qText.includes("race") || qText.includes("ethnicity") || qText.includes("veteran") || qText.includes("disability")) {{
-                    pick = grp.find(r => /decline|prefer not|rather not|do not wish|male|asian/i.test((r.closest("label")?.innerText || r.value || "").trim()));
-                }} else {{
-                    pick = grp.find(r => /^yes\b/i.test((r.closest("label")?.innerText || r.value || "").trim()));
-                }}
-                (pick || grp[0]).click();
-            }}
-        }});
+        function groupQ(el) {{
+            const g = el.closest("fieldset, div[role='group'], div[role='radiogroup']");
+            return g ? (g.querySelector("legend")?.innerText || g.innerText || "").trim() : ctxOf(el);
+        }}
 
-        // Checkboxes (required privacy / consent / gdpr)
-        document.querySelectorAll("input[type='checkbox']").forEach(cb => {{
-            if (!cb.checked && (cb.required || cb.name === "gdpr" || /agree|consent|privacy|terms|confirm|gdpr/i.test(cb.closest("label, div")?.innerText || ""))) {{
-                cb.click();
-            }}
-        }});
+        // Radio groups: pick the radio whose own label is the answer
+        __groups("input[type='radio']").forEach(grp => __radio(grp, groupQ(grp[0])));
+
+        // Checkboxes (privacy / consent / gdpr / multi-choice): tick only what __JA answers
+        __groups("input[type='checkbox']").forEach(list => __checks(list, list.length > 1 ? groupQ(list[0]) : ""));
 
         // Selects
-        document.querySelectorAll("select").forEach(sel => {{
-            if ((!sel.value || sel.selectedIndex <= 0) && sel.options.length > 1) {{
-                sel.selectedIndex = 1;
-                sel.dispatchEvent(new Event("change", {{ bubbles: true }}));
-            }}
-        }});
-        return "FILLED";
+        document.querySelectorAll("select").forEach(sel => __select(sel, __lbl(sel) || ctxOf(sel)));
+        return __result("FILLED");
     }})()
     '''
-    run_js(fill_js)
+    q = step(run_js(JA_JS + fill_js), guessed)
+    if q:
+        print(f"  [NEEDS-ANSWER] No truthful answer for required question: {q}")
+        config.log_application(company, title, base_url, score, "needs_answer", SOURCE, note=q)
+        record_failed(base_url)
+        if shortcode:
+            record_failed(shortcode)
+        return False
     time.sleep(1.0)
 
     # Resolve Workable React combobox dropdowns (role="combobox", e.g., CA_* notice period / right-to-work)
@@ -299,10 +283,10 @@ def process_job(job):
         }})()
         ''')
         time.sleep(0.45)
-        run_js(f'''
+        res = run_js(JA_JS + f'''
         (() => {{
             const cb = document.getElementById({json.dumps(cid)});
-            if (!cb) return "NO_CB";
+            if (!cb) return __result("NO_CB");
             let p = cb.parentElement;
             let ctx = "";
             for (let k = 0; k < 5 && p; k++) {{
@@ -312,81 +296,87 @@ def process_job(job):
             }}
             const ctrlId = cb.getAttribute("aria-controls");
             const listbox = (ctrlId ? document.getElementById(ctrlId) : null) ||
-                            Array.from(document.querySelectorAll('[role="listbox"]')).find(lb => lb.offsetHeight > 0 && !lb.innerText.includes("(+91)"));
-            if (!listbox) return "NO_LB";
+                            Array.from(document.querySelectorAll('[role="listbox"]')).find(lb => lb.offsetHeight > 0 && !lb.innerText.includes({json.dumps('(' + C['phone_country_code'] + ')')}));
+            if (!listbox) return __result("NO_LB");
             const opts = Array.from(listbox.querySelectorAll('[role="option"], li, div')).filter(o => o.offsetHeight > 0 && (o.innerText || "").trim().length > 0);
-            if (!opts.length) return "NO_OPTS";
-            let pick = null;
-            if (ctx.includes("notice")) {{
-                pick = opts.find(o => /immediate|none|0|less than|1 week|2 week|1 month/i.test(o.innerText));
-            }} else if (ctx.includes("right-to-work") || ctx.includes("visa") || ctx.includes("sponsor")) {{
-                pick = opts.find(o => /require.*sponsorship|need.*visa|no\\b/i.test(o.innerText)) || opts.find(o => /yes/i.test(o.innerText));
-            }} else if (ctx.includes("country") || ctx.includes("location")) {{
-                pick = opts.find(o => /india/i.test(o.innerText));
-            }}
-            (pick || opts[0]).click();
-            return "PICKED";
+            if (!opts.length) return __result("NO_OPTS");
+            const texts = opts.map(o => (o.innerText || "").trim());
+            const pick = opts[texts.indexOf(__ans(ctx, texts, "", __req(cb, ctx)))];
+            if (pick) pick.click();
+            else cb.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Escape", code: "Escape", keyCode: 27, bubbles: true }}));
+            return __result(pick ? "PICKED" : "NONE");
         }})()
         ''')
+        q = step(res, guessed)
+        if q:
+            print(f"  [NEEDS-ANSWER] No truthful answer for required question: {q}")
+            config.log_application(company, title, base_url, score, "needs_answer", SOURCE, note=q)
+            record_failed(base_url)
+            if shortcode:
+                record_failed(shortcode)
+            return False
         time.sleep(0.35)
 
     time.sleep(1.0)
 
+    # Protected window: a SIGTERM waits until the result row is written
+    config.begin_submit()
+    try:
+        return submit_and_log(company, title, base_url, shortcode, score, guessed)
+    finally:
+        config.end_submit()
+
+
+def submit_and_log(company, title, base_url, shortcode, score, guessed):
     print("  -> Clicking Submit application...")
-    run_js(r'''
+    sub = parse_json(run_js(r'''
     (() => {
+        const found = __PHRASES__;
         const btn = document.querySelector('button[data-ui="apply-button"]') ||
                     Array.from(document.querySelectorAll('button[type="submit"], button')).find(b => /submit application/i.test((b.innerText||"").trim()));
         if (btn && !btn.disabled) {
             btn.scrollIntoView({ behavior: "instant", block: "center" });
             btn.click();
-            return "CLICKED";
+            return JSON.stringify({ clicked: true, url: location.href, found: found });
         }
-        return "NO_BTN";
+        return JSON.stringify({ clicked: false });
     })()
-    ''')
+    '''.replace('__PHRASES__', PHRASES_JS)))
+    if not sub.get('clicked'):
+        print("  -> Submit button not found or disabled. Not logging.")
+        return False
     time.sleep(4.5)
 
-    ver_raw = run_js(r'''
+    vinfo = parse_json(run_js(r'''
     (() => {
         const url = window.location.href.toLowerCase();
         const text = (document.body.innerText || "").toLowerCase();
-        const confirmed = url.includes("submitted") ||
-                          url.includes("thank") ||
-                          text.includes("application has been submitted") ||
-                          text.includes("your application was sent") ||
-                          text.includes("thank you for applying") ||
-                          text.includes("we've received your application") ||
-                          text.includes("we have received your application") ||
-                          text.includes("application received");
+        const found = __PHRASES__;
         const err = Array.from(document.querySelectorAll('[role="alert"], [class*="error" i]'))
             .filter(e => e.offsetHeight > 0).map(e => (e.innerText||"").trim()).filter(Boolean).slice(0, 3).join(" | ");
-        return JSON.stringify({ confirmed, url, err });
+        const already = text.includes("already applied") || text.includes("you have already submitted");
+        return JSON.stringify({ found, url, err, already });
     })()
-    ''')
-    try:
-        vinfo = json.loads(ver_raw)
-        if isinstance(vinfo, str):
-            vinfo = json.loads(vinfo)
-    except Exception:
-        vinfo = {}
+    '''.replace('__PHRASES__', PHRASES_JS)))
 
-    if vinfo.get('confirmed'):
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-            csv.writer(f).writerow([today_str, company, title, base_url, 95.0, "applied", "workable_direct_applied"])
-        try:
-            shutil.copy2(APPLIED_CSV, CANONICAL_CSV)
-        except Exception:
-            pass
+    if vinfo.get('already'):
+        print("  -> Workable says this job was already applied to earlier. Skipping (not a new application).")
+        record_failed(base_url)
+        if shortcode:
+            record_failed(shortcode)
+        return False
+
+    if confirmed(sub, vinfo, ['submitted', 'thank']):
+        config.log_application(company, title, base_url, score, "applied", SOURCE, note="; ".join(guessed)[:500])
         _, today_wk, total_applied, _ = get_stats()
         print(f"  >>> SUCCESS: [{company} - {title}] LOGGED in applied.csv! Workable Today: {today_wk} | Total: {total_applied} / {TARGET_TOTAL} <<<")
         return True
     else:
         print(f"  -> Submission verification failed (err={vinfo.get('err')}). URL: {vinfo.get('url')}")
-        record_failed(base_url)
-        if shortcode:
-            record_failed(shortcode)
+        if vinfo:  # empty = run_js timed out (transient)
+            record_failed(base_url)
+            if shortcode:
+                record_failed(shortcode)
         return False
 
 
@@ -397,12 +387,15 @@ def main():
     print(f"Current Applied: {total_applied} / {TARGET_TOTAL} | Workable Today: {today_wk} / {MAX_WORKABLE_TODAY}")
     print("==================================================")
 
+    if not any_resume_exists():
+        print(f"[ABORT] No resume file found (checked {config.RESUME_PATH} and automation.resume_tracks). Add one and rerun.")
+        return
+
     if not os.path.exists(QUEUE_FILE):
         print(f"Queue file {QUEUE_FILE} not found.")
         return
 
-    with open(QUEUE_FILE, 'r', encoding='utf-8') as f:
-        queue = json.load(f)
+    queue = config.load_json(QUEUE_FILE, [])
 
     actionable = []
     for j in queue:

@@ -7,38 +7,27 @@ import csv
 import unicodedata
 import random
 from datetime import datetime, timedelta
-from experience_filter import is_valid_fresher_job, is_big_famous_company
+from experience_filter import is_valid_fresher_job, is_big_famous_company, is_allowed_location
 import chrome_tab_manager
 import config
+import form_answers
 
 C = config.CANDIDATE
 FAILED_FILE = "/tmp/failed_linkedin_jobs.json"
 
-def load_failed_ids():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE, "r") as f:
-                return set(json.load(f))
-        except Exception:
-            pass
-    return set()
-
 def record_failed_id(jid):
     FAILED_JOB_IDS.add(jid)
-    try:
-        with open(FAILED_FILE, "w") as f:
-            json.dump(list(FAILED_JOB_IDS), f)
-    except Exception:
-        pass
+    config.record_failed(FAILED_FILE, jid)
 
-FAILED_JOB_IDS = load_failed_ids()
+FAILED_JOB_IDS = config.load_failed(FAILED_FILE)
 
 APPLIED_CSV = config.APPLIED_CSV
-CANONICAL_CSV = config.CANONICAL_CSV
 JS_TMP_FILE = "/tmp/li_fast_exec.js"
-MAX_LI_PER_DAY = 150
+MAX_LI_PER_DAY = int((config.AUTOMATION.get('daily_caps') or {}).get('linkedin', config.AUTOMATION.get('default_daily_cap', 30)))
 TARGET_TOTAL = config.TARGET_TOTAL
 TAB_IDX = 1
+RUN_START = time.time()
+START_BUDGET = 100  # don't start a new application after this many seconds (stage timeout 175s)
 
 QUERIES = [
     # Priority 1: Low-Traffic Early-Applicant (<10 Applicants, f_JIYN=true, <=48h)
@@ -341,32 +330,20 @@ def get_stats():
                     pass
     return applied_urls, li_today_count, total_applied, recent_companies
 
-def append_csv(company, title, url):
-    norm_u = url.strip().rstrip('/')
-    if os.path.exists(APPLIED_CSV):
-        with open(APPLIED_CSV, mode='r', encoding='utf-8', errors='ignore') as f:
-            for r in csv.reader(f):
-                if len(r) >= 4 and r[3].strip().rstrip('/') == norm_u:
-                    return
-    today = datetime.now().strftime("%Y-%m-%d")
-    row = [today, company, title, url, 95.0, "applied", "linkedin_easy_apply"]
-    with open(APPLIED_CSV, mode='a', encoding='utf-8', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(row)
-    try:
-        with open(CANONICAL_CSV, mode='a', encoding='utf-8', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow(row)
-    except Exception:
-        pass
-    print(f"\n>>> LOGGED: [{company} - {title}] in applied.csv! <<<\n")
+def append_csv(company, title, url, note=""):
+    if config.log_application(company, title, url, 95.0, "applied", "linkedin_easy_apply", note=note):
+        print(f"\n>>> LOGGED: [{company} - {title}] in applied.csv! <<<\n")
 
+# Fill one Easy Apply step from __JA.answer (form_answers.ANSWER_JS is prepended at run time).
+# Returns {action, guessed[, q]}; action "needs_answer" means a required field has no truthful answer.
 STEP_AUTOFILL_JS = r"""
 (() => {
     const C = __CANDIDATE_JSON__;
+    const RESUME = __RESUME_NAME__;
+    const out = (o) => { o.guessed = __JA.guessed; return JSON.stringify(o); };
     try {
         const dialog = document.querySelector('dialog, [role="dialog"], .jobs-easy-apply-modal');
-        if (!dialog) return JSON.stringify({ action: "no_dialog" });
+        if (!dialog) return out({ action: "no_dialog" });
 
         const scrollable = dialog.querySelector('.jobs-easy-apply-modal__content, .artdeco-modal__content, [class*="content"]') || dialog;
         scrollable.scrollTop = scrollable.scrollHeight;
@@ -380,7 +357,7 @@ STEP_AUTOFILL_JS = r"""
         if (submitBtn && !submitBtn.disabled) {
             submitBtn.scrollIntoView({ behavior: "instant", block: "center" });
             submitBtn.click();
-            return JSON.stringify({ action: "submitted" });
+            return out({ action: "submitted" });
         }
 
         // 2. City / Location typeahead
@@ -394,61 +371,36 @@ STEP_AUTOFILL_JS = r"""
         const cityOption = document.querySelector('div[role="option"], [role="listbox"] [role="option"]');
         if (cityOption) cityOption.click();
 
+        const txt = el => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+        const box = el => el.closest('.fb-dash-form-element, [data-test-form-element], .jobs-easy-apply-form-element');
+        const labelOf = el => {
+            const l = txt(el.labels && el.labels[0]) || (el.getAttribute('aria-label') || '').trim();
+            if (l) return l;
+            const fs = el.closest('fieldset');
+            const lg = fs && fs.querySelector('legend');
+            if (lg) return txt(lg);
+            const b = box(el);
+            return txt(b && b.querySelector('label, legend, span[aria-hidden="true"]')) || el.placeholder || '';
+        };
+        const isReq = (el, q) => el.required || el.getAttribute('aria-required') === 'true' ||
+            (el.closest('fieldset') && el.closest('fieldset').getAttribute('aria-required') === 'true') || /\*/.test(q || '');
+        let needs = null;
+        const need = (el, q) => { if (!needs && isReq(el, q)) needs = q || 'unlabelled required field'; };
+        const optLabel = r => txt((r.id && dialog.querySelector('label[for="' + CSS.escape(r.id) + '"]')) || r.closest('label')) || (r.getAttribute('aria-label') || '').trim() || r.value || '';
+        const groupQ = g => {
+            const fs = g[0].closest('fieldset');
+            if (fs) return txt(fs.querySelector('legend')) || (fs.getAttribute('aria-label') || '').trim() || txt(fs);
+            return txt(box(g[0]));
+        };
+
         // 3. Inputs
-        const inputs = Array.from(dialog.querySelectorAll("input, textarea")).filter(i => i.type !== "hidden" && i.type !== "radio" && i.type !== "checkbox");
+        const inputs = Array.from(dialog.querySelectorAll("input, textarea")).filter(i => i.type !== "hidden" && i.type !== "radio" && i.type !== "checkbox" && i.type !== "file");
         inputs.forEach(inp => {
-            if (inp.value && inp.value.trim() !== "" && inp.getAttribute('aria-invalid') !== 'true') return;
-
-            const aria = (inp.getAttribute('aria-label') || '').toLowerCase();
-            const labelText = (inp.labels && inp.labels[0] ? inp.labels[0].innerText : '').toLowerCase();
-            let parentText = '';
-            let p = inp;
-            for (let i = 0; i < 4; i++) {
-                if (p && p.innerText && (p.innerText.includes("?") || p.innerText.includes("*"))) {
-                    parentText = p.innerText.toLowerCase();
-                    break;
-                }
-                p = p ? p.parentElement : null;
-            }
-            const errText = (inp.closest('.fb-dash-form-element, .artdeco-text-input--container, div')?.querySelector('.artdeco-inline-feedback--error')?.innerText || '').toLowerCase();
-            const qText = `${aria} ${labelText} ${parentText} ${errText} ${inp.name || ''} ${inp.id || ''}`.toLowerCase();
-
-            let val = C.experience_years || "1";
-            if (qText.includes("scale") || qText.includes("1-10") || qText.includes("1 to 10") || qText.includes("rate your") || qText.includes("rating")) {
-                val = "8";
-            } else if (qText.includes("cgpa") || qText.includes("gpa")) {
-                val = C.cgpa;
-            } else if (qText.includes("percentage") || qText.includes("percent") || qText.includes("marks")) {
-                val = C.percentage;
-            } else if (qText.includes("year") || qText.includes("experience") || qText.includes("exp") || qText.includes("how many") || qText.includes("total") || qText.includes("whole number") || qText.includes("decimal") || qText.includes("integer") || qText.includes("between") || inp.type === "number" || inp.inputMode === "numeric") {
-                val = C.experience_years;
-            } else if (qText.includes("ctc") || qText.includes("salary") || qText.includes("compensation")) {
-                val = C.expected_ctc_inr;
-            } else if (qText.includes("notice") || qText.includes("np") || qText.includes("serving")) {
-                val = C.notice_period_days;
-            } else if (qText.includes("email") || inp.type === "email") {
-                val = C.email;
-            } else if (qText.includes("phone") || qText.includes("mobile")) {
-                val = C.phone;
-            } else if (qText.includes("city") || qText.includes("location") || qText.includes("address")) {
-                val = C.city;
-            } else if (qText.includes("first") && qText.includes("name")) {
-                val = C.first_name;
-            } else if (qText.includes("last") && qText.includes("name")) {
-                val = C.last_name;
-            } else if (qText.includes("headline") || qText.includes("summary")) {
-                val = C.headline;
-            } else if (qText.includes("website") || qText.includes("portfolio") || qText.includes("github")) {
-                val = C.github_url;
-            } else if (qText.includes("linkedin")) {
-                val = C.linkedin_url;
-            } else if (inp.getAttribute('aria-invalid') === 'true') {
-                val = "1";
-            } else if (inp instanceof HTMLTextAreaElement || qText.includes("why") || qText.includes("about") || qText.includes("cover") || qText.includes("describe")) {
-                val = C.cover_letter;
-            } else {
-                val = "Yes";
-            }
+            if (inp.value && inp.value.trim() !== "") return;
+            const q = labelOf(inp);
+            const kind = (inp.type === "number" || inp.inputMode === "numeric" || /numeric/i.test(inp.id || '')) ? 'number' : undefined;
+            const val = __JA.answer(q, [], kind);
+            if (val === null) { need(inp, q); return; }
 
             const nativeSetter = Object.getOwnPropertyDescriptor(
                 inp instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype,
@@ -465,16 +417,13 @@ STEP_AUTOFILL_JS = r"""
         const selects = Array.from(dialog.querySelectorAll("select"));
         selects.forEach(sel => {
             if (sel.value && sel.value !== "" && !sel.value.toLowerCase().includes("select")) return;
-            let opts = Array.from(sel.options);
-            let opt = opts.find(o => {
-                const ot = o.text.toLowerCase();
-                return ot.includes("india") || ot.includes("yes") || ot.includes("immediate") || ot.includes("0-2") || ot.includes("0 - 1") || ot.includes("less than 1") || ot.includes("male") || ot.includes("bachelor") || ot.includes("b.tech") || ot.includes("native") || ot.includes("bilingual") || ot.includes("fluent") || ot.includes("professional") || ot.includes("bengaluru") || o.text === "5";
-            });
-            if (!opt && opts.length > 1) opt = opts[1];
-            if (opt) {
-                sel.value = opt.value;
-                sel.dispatchEvent(new Event('change', { bubbles: true }));
-            }
+            const opts = Array.from(sel.options);
+            const q = labelOf(sel);
+            const a = __JA.answer(q, opts.map(o => o.text.trim()));
+            const opt = a === null ? null : opts.find(o => o.text.trim() === a);
+            if (!opt) { need(sel, q); return; }
+            sel.value = opt.value;
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
         });
 
         // 5. Radios
@@ -486,39 +435,47 @@ STEP_AUTOFILL_JS = r"""
             radioGroups[name].push(r);
         });
         Object.values(radioGroups).forEach(group => {
-            if (!group.some(r => r.checked)) {
-                let target = group.find(r => {
-                    const l = (r.labels && r.labels[0] ? r.labels[0].innerText : r.value || '').toLowerCase();
-                    const q = (r.closest('fieldset')?.innerText || '').toLowerCase();
-                    if (q.includes('sponsorship') || q.includes('visa')) return l.includes('no');
-                    return l.includes("yes") || l.includes("immediate") || l.includes("authorized") || l.includes("consent");
-                }) || group[0];
-                target.checked = true;
-                target.dispatchEvent(new Event('change', { bubbles: true }));
-                const lbl = target.labels && target.labels[0] ? target.labels[0] : (target.parentElement ? target.parentElement : target);
-                lbl.click();
+            if (group.some(r => r.checked)) return;
+            if (group[0].closest('.jobs-resume-picker__resume-list-item, [data-test-jobs-resume-picker], [class*="resume-card"], [class*="document-upload"]')) return;
+            const labels = group.map(optLabel);
+            const q = groupQ(group);
+            const a = __JA.answer(q, labels);
+            const target = a === null ? null : group[labels.indexOf(a)];
+            if (!target) { need(group[0], q); return; }
+            target.click();
+            if (!target.checked) {
+                const lbl = target.id && dialog.querySelector('label[for="' + CSS.escape(target.id) + '"]');
+                if (lbl) lbl.click();
             }
         });
 
-        // 6. Checkboxes
+        // 6. Checkboxes: tick only when the answer to the label is Yes
         const cbs = Array.from(dialog.querySelectorAll("input[type='checkbox']:not(:checked)"));
         cbs.forEach(cb => {
-            cb.checked = true;
-            cb.dispatchEvent(new Event('change', { bubbles: true }));
-            cb.click();
+            const fs = cb.closest('fieldset');
+            const legend = fs ? txt(fs.querySelector('legend')) : '';
+            const q = ((legend ? legend + ' ' : '') + optLabel(cb)).trim();
+            const a = __JA.answer(q, ["Yes", "No"]);
+            if (a === "Yes") cb.click();
+            else if (a === null) need(cb, q);
         });
 
-        // 6b. Resume selection
-        const resumeCards = Array.from(dialog.querySelectorAll('.jobs-resume-picker__resume-list-item, [data-test-jobs-resume-picker] li, [class*="resume-card"], .jobs-document-upload__title'));
-        if (resumeCards.length > 0) {
-            const firstCard = resumeCards[0];
-            const selectBtn = firstCard.querySelector('button, input[type="radio"], [role="radio"]') || firstCard;
-            selectBtn.click();
+        // 6b. Resume: pick the card whose file name matches this job's track resume; else keep LinkedIn's preselection
+        if (RESUME) {
+            const want = RESUME.toLowerCase(), stem = want.replace(/\.pdf$/, '');
+            const resumeCards = Array.from(dialog.querySelectorAll('.jobs-resume-picker__resume-list-item, [data-test-jobs-resume-picker] li, [class*="resume-card"], [class*="document-upload-redesign-card"]'));
+            const hit = resumeCards.find(c => { const t = (c.innerText || '').toLowerCase(); return t.includes(want) || (stem.length > 3 && t.includes(stem)); });
+            if (hit) {
+                const radio = hit.querySelector('input[type="radio"], [role="radio"]');
+                const selected = radio ? (radio.checked || radio.getAttribute('aria-checked') === 'true') : /selected/.test(hit.className || '');
+                if (!selected) (radio || hit).click();
+            }
         }
 
-        return JSON.stringify({ action: "filled" });
+        if (needs) return out({ action: "needs_answer", q: needs });
+        return out({ action: "filled" });
     } catch(e) {
-        return JSON.stringify({ action: "error", msg: e.message });
+        return out({ action: "error", msg: e.message });
     }
 })();
 """.replace("__CANDIDATE_JSON__", json.dumps(C))
@@ -572,44 +529,107 @@ def close_dialog_if_open():
     })()
     """)
 
-def solve_easy_apply_modal(company, title, job_id):
-    for step in range(1, 9):
-        raw_res = run_js(STEP_AUTOFILL_JS)
-        try: res_obj = json.loads(raw_res)
-        except Exception: res_obj = {}
+# Post-submit evidence for THIS job only: the post-apply modal says the application was sent, or the
+# job-details pane (not the search list) of the current job id shows Applied / Application submitted.
+CONFIRM_APPLIED_JS = r"""
+(() => {
+    const jid = __JOB_ID__;
+    const dlg = document.querySelector('dialog, [role="dialog"], .jobs-easy-apply-modal, .artdeco-modal');
+    const dt = ((dlg && dlg.innerText) || '').toLowerCase();
+    if (/application (was )?sent|your application was sent|application submitted/.test(dt)) return 'CONFIRMED';
+    const u = location.href;
+    const cur = (u.match(/currentJobId=(\d+)/) || u.match(/\/jobs\/view\/(\d+)/) || [])[1];
+    if (cur !== jid) return 'OTHER_JOB';
+    const outside = Array.from(document.querySelectorAll('button, a, span'))
+        .filter(e => e.offsetHeight > 0 && !e.closest('[data-testid="lazy-column"]') && !e.closest('.jobs-search-results-list, .scaffold-layout__list'));
+    const own = e => (e.innerText || '').trim();
+    const applied = outside.some(e => { const t = own(e); return /^applied(\s+(now|just now|\d+\s+\w+\s+ago))?$/i.test(t) || /^application submitted/i.test(t); });
+    const stillEA = outside.some(e => (e.tagName === 'BUTTON' || e.tagName === 'A') && (own(e) === 'Easy Apply' || (e.getAttribute('aria-label') || '').includes('Easy Apply')));
+    return applied && !stillEA ? 'CONFIRMED' : 'NO';
+})()
+"""
 
+def confirm_applied(job_id, tries=3):
+    js = CONFIRM_APPLIED_JS.replace("__JOB_ID__", json.dumps(str(job_id)))
+    for i in range(tries):
+        if run_js(js) == "CONFIRMED":
+            return True
+        if i < tries - 1:
+            time.sleep(1.5)
+    return False
+
+def _modal_step(js):
+    """Run a modal step that may click Submit. Stays inside config's protected submit window only
+    when it reports a submit click (the caller then ends it after logging)."""
+    config.begin_submit()
+    raw = run_js(js)
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        obj = {}
+    if not isinstance(obj, dict):
+        obj = {}
+    if obj.get("action") != "submitted":
+        config.end_submit()
+    return obj
+
+def solve_easy_apply_modal(company, title, job_id):
+    """True = applied (logged), False = failed (caller records it), None = transient (not recorded)."""
+    clean_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
+    _, resume_path = config.resume_for(title)
+    step_js = form_answers.ANSWER_JS + STEP_AUTOFILL_JS.replace("__RESUME_NAME__", json.dumps(os.path.basename(resume_path)))
+    guessed = []
+
+    def add_guessed(obj):
+        for g in obj.get("guessed") or []:
+            if g not in guessed:
+                guessed.append(g)
+
+    def finish_submitted():
+        try:
+            time.sleep(2.5)
+            if confirm_applied(job_id):
+                append_csv(company, title, clean_url, note="; ".join(guessed)[:500])
+                close_dialog_if_open()
+                return True
+            print(f"    [Modal] Submit clicked but no confirmation for job {job_id}; not logging.")
+            close_dialog_if_open()
+            return False
+        finally:
+            config.end_submit()
+
+    for step in range(1, 9):
+        res_obj = _modal_step(step_js)
+        add_guessed(res_obj)
         action = res_obj.get("action")
         if action == "no_dialog":
             if step <= 2:
                 time.sleep(1.5)
                 continue
-            chk = run_js('(() => { return (document.body.innerText.includes("Application submitted") || document.body.innerText.includes("Applied")) ? "yes" : "no"; })()')
-            if chk == "yes":
-                clean_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
-                append_csv(company, title, clean_url)
+            if confirm_applied(job_id, tries=1):
+                append_csv(company, title, clean_url, note="; ".join(guessed)[:500])
                 return True
             print(f"    [Modal debug] step={step} no_dialog url={run_js('location.href')[:90]}")
             close_dialog_if_open()
-            return False
+            return None
 
         if action == "submitted":
-            time.sleep(2.5)
-            clean_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
-            append_csv(company, title, clean_url)
-            return True
+            return finish_submitted()
+
+        if action == "needs_answer":
+            q = res_obj.get("q", "")
+            print(f"    [NEEDS-ANSWER] [{company}] {title}: {q}")
+            config.log_application(company, title, clean_url, 95.0, "needs_answer", "linkedin_easy_apply", note=q[:500])
+            close_dialog_if_open()
+            return False
 
         # Wait for React state flush, then advance/submit
         time.sleep(0.5)
-        adv_raw = run_js(ADVANCE_MODAL_JS)
-        try: adv_obj = json.loads(adv_raw)
-        except Exception: adv_obj = {}
+        adv_obj = _modal_step(ADVANCE_MODAL_JS)
         adv_act = adv_obj.get("action")
 
         if adv_act == "submitted":
-            time.sleep(2.5)
-            clean_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
-            append_csv(company, title, clean_url)
-            return True
+            return finish_submitted()
         elif adv_act == "advanced":
             time.sleep(1.2)
         elif adv_act == "blocked_validation":
@@ -627,70 +647,24 @@ def solve_easy_apply_modal(company, title, job_id):
             close_dialog_if_open()
             return False
         elif adv_act == "no_dialog":
-            chk = run_js('(() => { return (document.body.innerText.includes("Application submitted") || document.body.innerText.includes("Applied")) ? "yes" : "no"; })()')
-            if chk == "yes":
-                clean_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
-                append_csv(company, title, clean_url)
+            if confirm_applied(job_id, tries=1):
+                append_csv(company, title, clean_url, note="; ".join(guessed)[:500])
                 return True
             close_dialog_if_open()
-            return False
+            return None
         time.sleep(1.0)
 
     close_dialog_if_open()
     return False
 
 def is_vetted_job(title, company, full_text):
-    norm_title = unicodedata.normalize('NFKD', title).lower()
-    norm_comp = unicodedata.normalize('NFKD', company).lower()
+    """Title/domain/experience checks live in experience_filter.is_valid_fresher_job (called first);
+    this only adds the MNC check and the stale-card recency check."""
     norm_full = unicodedata.normalize('NFKD', full_text).lower()
 
     is_big, big_reason = is_big_famous_company(company)
     if is_big:
         return False, f"MNC blacklist: {company} ({big_reason})"
-
-    senior_blacklist = [
-        'senior', 'sr.', 'sr ', 'lead', 'principal', 'staff', 'director', 
-        'manager', 'head of', 'architect', 'expert', 'sde 2', 'sde 3', 'sde2', 'sde3',
-        'sde ii', 'sde iii', 'level 2', 'level 3', 'l2', 'l3', 'vp', 'vice president',
-        'sde3/4', 'sde 3/4', 'product owner', 'product manager', 'engineer ii', 'engineer iii',
-        ' ii ', ' iii ', ' iv ', ' ii', ' iii'
-    ]
-    if any(sb in norm_title for sb in senior_blacklist):
-        return False, f"Senior blacklist: {title}"
-
-    # Experience check > 2 yrs
-    m_exp = re.findall(r'(\d+)\s*(?:-|to|\+)\s*(\d+)?\s*(?:yr|year)s?', norm_title)
-    for m in m_exp:
-        if int(m[0]) >= 2:
-            return False, f"Experience req >= 2 yrs: {title}"
-
-    domain_blacklist = [
-        'mechanical', 'civil', 'electrical', 'automotive', 'production', 
-        'manufacturing', 'metallurgy', 'aluminium', 'lifts', 'elevator', 
-        'chemical', 'construction', 'plant', 'maintenance', 'site engineer', 
-        'supply chain', 'scm', 'logistics', 'warehouse', 'insurance', 'motor', 'sales', 
-        'marketing', 'business development', 'bpo', 'telecaller', 'customer support', 
-        'cst', 'customer success', 'customer experience', 'voice process', 'non-voice', 
-        'content writer', 'copywriter', 'hr', 'recruiter', 'talent acquisition', 
-        'accounting', 'auditing', 'finance', 'collections', 'legal', 'medical', 'labview',
-        'sap abap', 'sap hana', 'abap', 'commissioning',
-        'cad', 'autocad', 'fire', 'hvac', 'piping', 'plumbing', 'mep', 'det', 'diploma',
-        'instrumentation', 'welding', 'structural', 'draftsman', 'fabrication', 'technician',
-        'uav', 'avionics', 'drone', 'aerospace', 'chemist', 'laboratory', 'ndt', 'qc'
-    ]
-    if any(db in norm_title for db in domain_blacklist):
-        return False, f"Domain blacklist: {title}"
-
-    tech_allowlist = [
-        'software', 'developer', 'engineer', 'sde', 'full stack', 'fullstack', 
-        'frontend', 'front end', 'backend', 'back end', 'web', 'android', 
-        'kotlin', 'react', 'flutter', 'mobile', 'python', 'java', 'node', 
-        'golang', 'ai', 'ml', 'artificial intelligence', 'machine learning', 'llm', 'generative',
-        'data', 'qa', 'quality assurance', 'sdet', 'programmer', 'cloud', 'devops',
-        'cyber', 'security', 'ios', 'typescript', 'next.js', 'rust', 'automation', 'platform', 'embedded'
-    ]
-    if not any(ta in norm_title for ta in tech_allowlist):
-        return False, f"Non-software title: {title}"
 
     # Recency check: reject only explicit stale cards (>48h); '&f_TPR=r172800' enforces <=48h even when LinkedIn replaces date with 'Viewed'
     if any(old in norm_full for old in ['week ago', 'weeks ago', 'month ago', 'months ago', 'year ago', '30+ days', '3 days ago', '4 days ago', '5 days ago', '6 days ago']):
@@ -764,6 +738,8 @@ def process_search_query(search_url):
 
     pending_view_jobs = []
     for c in cards:
+        if time.time() - RUN_START > START_BUDGET:
+            return True
         applied_urls, li_count, total_applied, recent_companies = get_stats()
         if li_count >= MAX_LI_PER_DAY or total_applied >= TARGET_TOTAL:
             print("Target reached for LinkedIn batch or total!")
@@ -790,6 +766,10 @@ def process_search_query(search_url):
             if ll != title.lower():
                 company = l
                 break
+        # Location line (e.g. "Bengaluru, Karnataka, India (On-site)", "United States (Remote)"); None = not found, not checked
+        locs = [l for l in lines[1:] if l.strip().lower() != title.lower() and not re.search(r'\d', l) and (
+            re.search(r'\((on-site|remote|hybrid)\)', l, re.I) or ',' in l or is_allowed_location(l))]
+        location = next((l for l in locs if re.search(r'\((on-site|remote|hybrid)\)', l, re.I)), locs[-1] if locs else None)
 
         comp_clean = re.sub(r'[^a-z0-9]', '', company.lower().strip())
         if comp_clean and comp_clean not in GENERIC_COMPANIES and comp_clean in recent_companies:
@@ -800,7 +780,7 @@ def process_search_query(search_url):
         if comp_title in applied_urls or comp_title in FAILED_JOB_IDS:
             continue
 
-        is_fresher, r_fresher = is_valid_fresher_job(title, "", "", company_name=company)
+        is_fresher, r_fresher = is_valid_fresher_job(title, "", "", company_name=company, location=location)
         if not is_fresher:
             continue
 
@@ -866,19 +846,21 @@ def process_search_query(search_url):
         if not info.get("hasEA"):
             # On narrow viewports (e.g. w=854), split-pane Easy Apply button is hidden; queue direct /jobs/view/{job_id}/
             if info.get("w", 1200) < 1050 or not info.get("desc"):
-                pending_view_jobs.append((job_id, company, title, comp_title))
+                pending_view_jobs.append((job_id, company, title, comp_title, location))
             else:
                 record_failed_id(comp_title)
             continue
 
         jd_text = info.get("desc", "")
-        if jd_text:
-            jd_ok, jd_reason = is_valid_fresher_job(title, "", f"https://www.linkedin.com/jobs/view/{job_id}/", body_text=jd_text, company_name=company)
-            if not jd_ok:
-                print(f"[SKIP-JD-FILTER] [{company}] {title}: {jd_reason}")
-                record_failed_id(job_id)
-                record_failed_id(comp_title)
-                continue
+        if not jd_text:
+            print(f"[SKIP-NO-JD] [{company}] {title}: job description not read; not applying unfiltered.")
+            continue
+        jd_ok, jd_reason = is_valid_fresher_job(title, "", f"https://www.linkedin.com/jobs/view/{job_id}/", body_text=jd_text, company_name=company, location=location)
+        if not jd_ok:
+            print(f"[SKIP-JD-FILTER] [{company}] {title}: {jd_reason}")
+            record_failed_id(job_id)
+            record_failed_id(comp_title)
+            continue
 
         print(f"Clicking Easy Apply for [{company}] {title}...")
         run_js("""
@@ -903,7 +885,10 @@ def process_search_query(search_url):
         success = solve_easy_apply_modal(company, title, job_id)
         if success:
             print(f"SUCCESS: Applied to [{company}] {title}!")
-            time.sleep(1.5)
+            time.sleep(random.uniform(20, 45))  # pace submissions; the account hit a checkpoint after ~165 fast actions
+        elif success is None:
+            print(f"Modal did not open / no result for [{company}] {title}; will retry later.")
+            time.sleep(1.0)
         else:
             print(f"Modal could not be submitted for [{company}] {title}")
             record_failed_id(job_id)
@@ -911,7 +896,9 @@ def process_search_query(search_url):
             time.sleep(1.0)
 
     # Direct /jobs/view/{job_id}/ fallback when split-pane right panel is hidden at narrow viewport widths
-    for job_id, company, title, comp_title in pending_view_jobs:
+    for job_id, company, title, comp_title, location in pending_view_jobs:
+        if time.time() - RUN_START > START_BUDGET:
+            return True
         applied_urls, li_count, total_applied, recent_companies = get_stats()
         if li_count >= MAX_LI_PER_DAY or total_applied >= TARGET_TOTAL:
             return True
@@ -944,19 +931,22 @@ def process_search_query(search_url):
             vinfo = json.loads(v_raw)
         except Exception:
             vinfo = {}
+        if not isinstance(vinfo, dict) or not vinfo:
+            continue  # run_js failed / page not loaded: transient, don't record
         if vinfo.get("applied") or not vinfo.get("hasEA"):
             print(f"[SKIP-VIEW] [{company}] {title}: applied={vinfo.get('applied')}, hasEA={vinfo.get('hasEA')}")
             record_failed_id(job_id)
             record_failed_id(comp_title)
             continue
         jd_text = vinfo.get("desc", "")
-        if jd_text:
-            jd_ok, jd_reason = is_valid_fresher_job(title, "", view_url, body_text=jd_text, company_name=company)
-            if not jd_ok:
-                print(f"[SKIP-JD-FILTER] [{company}] {title}: {jd_reason}")
-                record_failed_id(job_id)
-                record_failed_id(comp_title)
-                continue
+        if not jd_text:
+            continue
+        jd_ok, jd_reason = is_valid_fresher_job(title, "", view_url, body_text=jd_text, company_name=company, location=location)
+        if not jd_ok:
+            print(f"[SKIP-JD-FILTER] [{company}] {title}: {jd_reason}")
+            record_failed_id(job_id)
+            record_failed_id(comp_title)
+            continue
 
         print(f"Clicking Easy Apply (direct view) for [{company}] {title}...")
         run_js("""
@@ -975,7 +965,10 @@ def process_search_query(search_url):
         success = solve_easy_apply_modal(company, title, job_id)
         if success:
             print(f"SUCCESS: Applied to [{company}] {title}!")
-            time.sleep(1.5)
+            time.sleep(random.uniform(20, 45))  # pace submissions; the account hit a checkpoint after ~165 fast actions
+        elif success is None:
+            print(f"Modal did not open / no result for [{company}] {title}; will retry later.")
+            time.sleep(1.0)
         else:
             print(f"Modal could not be submitted for [{company}] {title}")
             record_failed_id(job_id)
@@ -987,13 +980,7 @@ def process_search_query(search_url):
 QUERY_COOLDOWN_FILE = "/tmp/linkedin_query_cooldown.json"
 
 def load_query_cooldown():
-    if os.path.exists(QUERY_COOLDOWN_FILE):
-        try:
-            with open(QUERY_COOLDOWN_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    return config.load_json(QUERY_COOLDOWN_FILE, {})
 
 def save_query_cooldown(cd):
     try:
@@ -1024,7 +1011,8 @@ def main():
     now_ts = time.time()
     active_queries = [q for q in QUERIES if now_ts - cooldowns.get(q, 0) > 900]
     if not active_queries:
-        active_queries = list(QUERIES)
+        print("All LinkedIn queries are cooling down; exiting.")
+        return
     low_traffic = sorted([q for q in active_queries if 'f_JIYN=true' in q], key=lambda q: cooldowns.get(q, 0))
     general = sorted([q for q in active_queries if 'f_JIYN=true' not in q], key=lambda q: cooldowns.get(q, 0))
     # Interleave 1 low-traffic (<10 applicants) + 1 global/remote/India general query so neither starves

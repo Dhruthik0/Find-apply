@@ -12,21 +12,48 @@ CANDIDATE_EMAIL = config.CANDIDATE.get('email', 'your configured Gmail')
 
 _AUTH_MISSING = False
 
-def get_latest_otp(service_name=None, max_age_minutes=5):
+_KEYWORD = re.compile(r'(?:verification|security|confirmation|login|one[- ]time|access)?\s*(?:code|otp|passcode|password|pin)\b', re.I)
+_TOKEN = re.compile(r'\b[A-Za-z0-9]{4,8}\b')
+
+
+def _looks_like_code(tok):
+    # a digit, or random-looking mixed case (Greenhouse sends codes like "qXbTzRwa"; words like
+    # "Welcome" only have a capital first letter)
+    return any(c.isdigit() for c in tok) or (any(c.islower() for c in tok) and any(c.isupper() for c in tok[1:]))
+
+
+def extract_code(message):
+    """The code that follows an OTP keyword (within 60 chars), or None. Requires a digit; skips years."""
+    text = re.sub(r'<[^>]+>', ' ', message or '')
+    text = re.sub(r'&nbsp;|\s+', ' ', text)
+    for kw in _KEYWORD.finditer(text):
+        for tok in _TOKEN.finditer(text[kw.end():kw.end() + 60]):
+            code = tok.group(0)
+            if not _looks_like_code(code):
+                continue
+            if len(code) == 4 and code.isdigit() and code[:2] in ('19', '20'):
+                continue  # a year, not a code
+            return code
+    return None
+
+
+def get_latest_otp(service_name=None, since_ts=None):
     """
-    Scans configured Gmail for recent OTP, verification code, or security code emails.
-    Returns (code, message_id, subject) or None if not found.
+    Searches Gmail for OTP emails received after `since_ts` (unix seconds; default: 5 minutes ago).
+    Returns (code, message_id, subject) or None.
     """
     global _AUTH_MISSING
     if _AUTH_MISSING:
         return None
-    query = f'newer_than:{max_age_minutes}m ("security code" OR "verification code" OR "OTP" OR "confirmation code" OR "login code" OR "one-time password" OR "passcode")'
+    since_ts = int(since_ts or time.time() - 300)
+    # Gmail's newer_than: has no minutes unit ("5m" means 5 months); after:<unix seconds> is exact.
+    query = f'after:{since_ts} ("security code" OR "verification code" OR "OTP" OR "confirmation code" OR "login code" OR "one-time password" OR "passcode")'
     if service_name:
         query += f' {service_name}'
 
     try:
         proc = subprocess.run(
-            GMAIL_BIN + ['readonly', 'search', query, '--max', '5', '--json'],
+            GMAIL_BIN + ['readonly', 'search', query, '--max', '3', '--json'],
             capture_output=True, text=True, timeout=15
         )
         if proc.returncode != 0:
@@ -38,72 +65,36 @@ def get_latest_otp(service_name=None, max_age_minutes=5):
                 print(f"[OTP Helper] Error checking Gmail: {err_msg or proc.returncode}")
             return None
         items = json.loads(proc.stdout or '[]')
-        if not items:
-            return None
-
-        # Sort items by id/order and check latest
         for item in items[:3]:
-            latest_id = item['id']
-            msg_out = subprocess.check_output(
-                GMAIL_BIN + ['readonly', 'get', latest_id],
-                stderr=subprocess.DEVNULL
-            ).decode('utf-8', errors='ignore')
-
-            # 1. Check for prominent <h1>/<h2>/<h3>/<strong>/<b> tags with 4-8 digits
-            m = re.search(r'<(?:h1|h2|h3|strong|b)[^>]*>\s*([A-Z0-9]{4,8})\s*</(?:h1|h2|h3|strong|b)>', msg_out, re.IGNORECASE)
-            if m:
-                code = m.group(1).strip()
-                if not (len(code) == 4 and code.startswith('202')): # avoid year false positives
-                    return code, latest_id, "Found in header/bold tag"
-
-            # 2. Check for explicit phrases: 'code is 123456', 'security code: 123456', 'otp is 123456', etc.
-            m = re.search(
-                r'(?:security code|verification code|confirmation code|your code is|otp is|use code|one-time password|passcode)[:\s]*([A-Z0-9]{4,8})\b',
-                msg_out,
-                re.IGNORECASE
-            )
-            if m:
-                return m.group(1).strip(), latest_id, "Found via phrase match"
-
-            # 3. Check for standalone 4 to 8 digit numbers surrounded by whitespace/tags
-            digits = re.findall(r'(?:>|\s|\b)(\d{4,8})(?:<|\s|\b)', msg_out)
-            if digits:
-                for d in digits:
-                    if len(d) in (4, 5, 6, 7, 8) and not (len(d) == 4 and d.startswith('202')):
-                        return d, latest_id, "Found standalone digits"
-
+            msg_id = item['id']
+            msg_out = subprocess.run(
+                GMAIL_BIN + ['readonly', 'get', msg_id], capture_output=True, timeout=15
+            ).stdout.decode('utf-8', errors='ignore')
+            code = extract_code(msg_out)
+            if code:
+                return code, msg_id, "keyword match"
     except Exception as e:
         print(f"[OTP Helper] Error checking Gmail: {e}")
 
     return None
 
-def wait_for_otp(service_name=None, timeout_seconds=40, poll_interval=3):
+
+def wait_for_otp(service_name=None, timeout_seconds=40, poll_interval=3, since_ts=None):
     """
-    Polls Gmail for a fresh OTP email arriving within timeout_seconds.
-    First tries with service_name, then falls back to any service.
+    Polls Gmail for an OTP email that arrived after `since_ts` (default: 60s before this call).
+    With a service_name, only that service's emails are used, so another site's code is never entered.
     """
+    since_ts = since_ts or time.time() - 60
     start = time.time()
     print(f"[OTP Helper] Scanning {CANDIDATE_EMAIL} for OTP ({service_name or 'any service'})...")
     while time.time() - start < timeout_seconds:
-        # Check specific service
-        if service_name:
-            res = get_latest_otp(service_name=service_name, max_age_minutes=3)
-            if _AUTH_MISSING:
-                return None
-            if res:
-                code, mid, method = res
-                print(f"[OTP Helper] Found OTP: {code} from {service_name} (msg: {mid}, {method})")
-                return code
-
-        # Check general
-        res = get_latest_otp(service_name=None, max_age_minutes=3)
+        res = get_latest_otp(service_name=service_name, since_ts=since_ts)
         if _AUTH_MISSING:
             return None
         if res:
             code, mid, method = res
-            print(f"[OTP Helper] Found OTP: {code} (msg: {mid}, {method})")
+            print(f"[OTP Helper] Found OTP from {service_name or 'email'} (msg: {mid}, {method})")
             return code
-
         time.sleep(poll_interval)
 
     print("[OTP Helper] No fresh OTP email arrived within timeout.")
@@ -133,15 +124,16 @@ def solve_chrome_tab_otp(tab_idx, service_name=None):
         data = json.loads(raw) if raw else {}
         if data.get('hasPrompt') and data.get('hasInput'):
             print(f"🔒 [Tab {tab_idx}] OTP / Security code prompt detected on page! Fetching code from {CANDIDATE_EMAIL}...")
+            since = time.time() - 120  # the email may have been sent when the form was submitted
             time.sleep(3)
-            otp = wait_for_otp(service_name=service_name, timeout_seconds=35)
+            otp = wait_for_otp(service_name=service_name, timeout_seconds=35, since_ts=since)
             if otp:
                 fill_js = f'''
                 (() => {{
                     const inp = document.querySelector('input[name*="code" i], input[id*="code" i], input[placeholder*="code" i], input[name*="otp" i], input[id*="otp" i], input[placeholder*="otp" i], input[autocomplete="one-time-code"]');
                     if (inp) {{
                         inp.focus();
-                        inp.value = "{otp}";
+                        inp.value = {json.dumps(otp)};
                         inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
                         inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
                     }}
@@ -156,7 +148,7 @@ def solve_chrome_tab_otp(tab_idx, service_name=None):
                 }})()
                 '''
                 chrome_tab_manager.run_tab_js(tab_idx, fill_js)
-                print(f"🔑 [Tab {tab_idx}] Successfully entered OTP {otp} and submitted!")
+                print(f"🔑 [Tab {tab_idx}] Entered OTP and clicked submit.")
                 time.sleep(3.0)
                 return True
     except Exception as e:
@@ -165,5 +157,5 @@ def solve_chrome_tab_otp(tab_idx, service_name=None):
     return False
 
 if __name__ == '__main__':
-    res = get_latest_otp(max_age_minutes=30)
+    res = get_latest_otp(since_ts=time.time() - 1800)
     print("Latest OTP test result:", res)

@@ -6,37 +6,37 @@ import csv
 import os
 import random
 from datetime import datetime, timedelta
-from experience_filter import is_valid_fresher_job
+from experience_filter import is_valid_fresher_job, _has_term
 from otp_helper import solve_chrome_tab_otp
 import chrome_tab_manager
 import config
+import form_answers
 
 APPLIED_CSV = config.APPLIED_CSV
-CANONICAL_CSV = config.CANONICAL_CSV
 TARGET_TOTAL = config.TARGET_TOTAL
 MAX_NK_TODAY = 150
 TAB_IDX = 8
 FAILED_FILE = '/tmp/failed_naukri_jobs.json'
+SOURCE = "naukri_direct_applied"
 C = config.CANDIDATE
 
+STAGE_BUDGET = 75      # orchestrator stage timeout (SIGTERM) for Naukri
+MIN_START_LEFT = 45    # don't start a new candidate with less than this left
+START_TS = time.time()
+
+def time_left():
+    return STAGE_BUDGET - (time.time() - START_TS)
+
+def job_id(u):
+    m = re.search(r'-(\d{10,14})$', (u or '').split('?')[0].rstrip('/'))
+    return m.group(1) if m else ""
+
 def get_failed_jobs():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE) as f:
-                return set(json.load(f))
-        except Exception:
-            return set()
-    return set()
+    return config.load_failed(FAILED_FILE)
 
 def record_failed_job(u, jid=""):
-    failed = get_failed_jobs()
-    if u: failed.add(u)
-    if jid: failed.add(jid)
-    try:
-        with open(FAILED_FILE, 'w') as f:
-            json.dump(list(failed), f)
-    except Exception:
-        pass
+    config.record_failed(FAILED_FILE, u)
+    config.record_failed(FAILED_FILE, jid)
 
 CITY_ROLES = [
     "it-jobs-in-bengaluru",
@@ -165,8 +165,8 @@ def get_stats():
                     total += 1
                     u = r[3].strip()
                     applied.add(u)
-                    m = re.search(r'-(\d{10,14})$', u)
-                    if m: applied.add(m.group(1))
+                    jid = job_id(u)
+                    if jid: applied.add(jid)
                     if r[0].strip().startswith(today_str) and 'naukri.com' in u:
                         nk_today_count += 1
                     try:
@@ -235,18 +235,26 @@ CHATBOT_SOLVER_JS = r"""
             triggerSend();
         };
 
-        // 1. Radio buttons or Checkboxes in active question
+        const G = () => __JA.guessed;
+        const textOf = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+        const pickAndClick = (els, kind) => {
+            const texts = els.map(textOf);
+            const ans = __JA.answer(activeText, texts);
+            if (ans === null) return JSON.stringify({ hasDrawer: true, action: "needs_answer", q: activeText.slice(0, 200), guessed: G() });
+            const target = els[texts.indexOf(ans)];
+            if (!target) return null;
+            clickOption(target);
+            return JSON.stringify({ hasDrawer: true, action: kind + ans, guessed: G() });
+        };
+
+        // 1. Radio buttons or Checkboxes in active question (labels preferred over the bare inputs)
         const allOptionContainers = Array.from(drawer.querySelectorAll('.ssrc__radio-btn-container, .singleselect-radiobutton, .multiselect-checkbox, .ssrc__checkbox-btn-container, fieldset, [class*="radio"], [class*="checkbox"], .multicheckboxes-container, .multiselectcheckboxes'));
         const activeContainer = (allOptionContainers.length > 0 ? allOptionContainers[allOptionContainers.length - 1] : (msgItems.length > 0 ? msgItems[msgItems.length - 1] : drawer));
-        const options = Array.from(activeContainer.querySelectorAll('label, .ssrc__label, .mcc__label, input[type="radio"], input[type="checkbox"], input.mcc__checkbox'));
+        let options = Array.from(activeContainer.querySelectorAll('label, .ssrc__label, .mcc__label')).filter(el => textOf(el));
+        if (options.length === 0) options = Array.from(activeContainer.querySelectorAll('input[type="radio"], input[type="checkbox"], input.mcc__checkbox')).filter(el => textOf(el));
         if (options.length > 0) {
-            let targetOpt = options.find(r => {
-                const t = (r.innerText || r.value || r.id || '').trim().toLowerCase();
-                return t.includes("above 75") || t.includes("above 80") || t.includes("yes") || t.includes("immediate") || t.includes("2026") || t.includes("full time") || t.includes("speak and write");
-            });
-            if (!targetOpt) targetOpt = options[0];
-            clickOption(targetOpt);
-            return JSON.stringify({ hasDrawer: true, action: "CLICKED_OPTION_" + (targetOpt.innerText || targetOpt.value || targetOpt.id || '').trim() });
+            const r = pickAndClick(options, "CLICKED_OPTION_");
+            if (r) return r;
         }
 
         // 1b. Generic chips/pills/buttons in message container
@@ -255,12 +263,8 @@ CHATBOT_SOLVER_JS = r"""
             return t.length > 0 && t.length < 50 && !['save', 'submit', 'send', 'close'].includes(t.toLowerCase());
         });
         if (anyChips.length > 0) {
-            let targetChip = anyChips.find(r => {
-                const t = (r.innerText || '').trim().toLowerCase();
-                return t === "1" || t === "0" || t.includes("yes") || t.includes("immediate") || t.includes("2026") || t.includes("bengaluru") || t.includes("above 75");
-            }) || anyChips[0];
-            clickOption(targetChip);
-            return JSON.stringify({ hasDrawer: true, action: "CLICKED_CHIP_" + targetChip.innerText.trim() });
+            const r = pickAndClick(anyChips, "CLICKED_CHIP_");
+            if (r) return r;
         }
 
         // 2. Currently working -> No
@@ -269,44 +273,33 @@ CHATBOT_SOLVER_JS = r"""
             if (noOpt) {
                 noOpt.click();
                 triggerSend();
-                return JSON.stringify({ hasDrawer: true, action: "CLICKED_NO_CURRENTLY_WORKING" });
+                return JSON.stringify({ hasDrawer: true, action: "CLICKED_NO_CURRENTLY_WORKING", guessed: G() });
             }
         }
 
-        // 3. Location / Relocate chips or labels
+        // 3. Location / Relocate chips or labels anywhere in the drawer
         if (activeText.includes("residing in") || activeText.includes("relocate") || activeText.includes("location") || activeText.includes("preferred city")) {
-            const blrOpt = Array.from(drawer.querySelectorAll('.mcc__label, .chatbot_Chip, label, span, div, button')).find(s => {
-                const t = (s.innerText || '').trim().toLowerCase();
-                return t === "bengaluru" || t === "bangalore" || t === "yes" || t === "hyderabad" || t === "pune";
+            const locOpts = Array.from(drawer.querySelectorAll('.mcc__label, .chatbot_Chip, label, button')).filter(s => {
+                const t = (s.innerText || '').trim();
+                return t.length > 0 && t.length < 40 && !['save', 'submit', 'send', 'close'].includes(t.toLowerCase());
             });
-            if (blrOpt) {
-                blrOpt.click();
-                triggerSend();
-                return JSON.stringify({ hasDrawer: true, action: "CLICKED_LOCATION" });
+            if (locOpts.length > 0) {
+                const texts = locOpts.map(textOf);
+                const ans = __JA.answer(activeText, texts);
+                const el = ans === null ? null : locOpts[texts.indexOf(ans)];
+                if (el) {
+                    el.click();
+                    triggerSend();
+                    return JSON.stringify({ hasDrawer: true, action: "CLICKED_LOCATION_" + ans, guessed: G() });
+                }
             }
         }
 
         // 4. Text input
-        const area = drawer.querySelector('.textArea[contenteditable="true"], textarea, input[type="text"]');
+        const area = drawer.querySelector('.textArea[contenteditable="true"], textarea, input[type="text"], input[type="number"]');
         if (area && area.offsetWidth > 0 && area.offsetHeight > 0) {
-            let val = C.experience_years || "1";
-            if (activeText.includes("expected ctc") || activeText.includes("expected salary") || activeText.includes("expected compensation")) {
-                val = activeText.includes("lacs") || activeText.includes("lpa") ? C.expected_ctc_lpa : C.expected_ctc_inr;
-            } else if (activeText.includes("current ctc") || activeText.includes("current salary")) {
-                val = C.current_ctc_inr;
-            } else if (activeText.includes("notice")) {
-                val = C.notice_period_days;
-            } else if (activeText.includes("experience") || activeText.includes("years")) {
-                val = C.experience_years;
-            } else if (activeText.includes("location") || activeText.includes("city")) {
-                val = C.city;
-            } else if (activeText.includes("github") || activeText.includes("portfolio")) {
-                val = C.github_url;
-            } else if (activeText.includes("linkedin")) {
-                val = C.linkedin_url;
-            } else {
-                val = "Yes";
-            }
+            const val = __JA.answer(activeText, [], area.type === 'number' ? 'number' : undefined);
+            if (val === null) return JSON.stringify({ hasDrawer: true, action: "needs_answer", q: activeText.slice(0, 200), guessed: G() });
 
             area.focus();
             if (area.isContentEditable) {
@@ -316,24 +309,27 @@ CHATBOT_SOLVER_JS = r"""
             }
             area.dispatchEvent(new Event('input', { bubbles: true }));
             triggerSend();
-            return JSON.stringify({ hasDrawer: true, action: "TYPED_AND_SENT_" + val });
+            return JSON.stringify({ hasDrawer: true, action: "TYPED_AND_SENT_" + val, guessed: G() });
         }
 
         // 5. Plain submit/save/apply button inside drawer
         const subBtn = drawer.querySelector('.send:not(.disabled) .sendMsg, .send:not(.disabled), button.save, button.submit');
         if (subBtn) {
             subBtn.click();
-            return JSON.stringify({ hasDrawer: true, action: "CLICKED_SUBMIT" });
+            return JSON.stringify({ hasDrawer: true, action: "CLICKED_SUBMIT", guessed: G() });
         }
 
-        return JSON.stringify({ hasDrawer: true, action: "WAITING_DRAWER" });
+        return JSON.stringify({ hasDrawer: true, action: "WAITING_DRAWER", guessed: G() });
     } catch(e) {
         return JSON.stringify({ hasDrawer: false, error: e.toString() });
     }
 })()
 """.replace("__CANDIDATE_JSON__", json.dumps(C))
+CHATBOT_SOLVER_JS = form_answers.ANSWER_JS + CHATBOT_SOLVER_JS
 
-def handle_chatbot_loop():
+def handle_chatbot_loop(guessed):
+    """Answer the apply chatbot. Returns ("ok", None), ("stuck", None) or ("needs_answer", question).
+    Answers that were not config facts are appended to `guessed`."""
     last_action = None
     repeat_cnt = 0
     for attempt in range(15):
@@ -344,21 +340,39 @@ def handle_chatbot_loop():
             res = {}
 
         if not res.get('hasDrawer'):
-            return True
+            return "ok", None
 
+        for g in res.get('guessed') or []:
+            if g not in guessed:
+                guessed.append(g)
         action = res.get('action')
         print(f"    [Chatbot step {attempt+1}] {action}")
+        if action == "needs_answer":
+            return "needs_answer", res.get('q', '')
         if action == last_action:
             repeat_cnt += 1
             if repeat_cnt >= 2:
                 # Break out of stuck chatbot prompt instead of burning 15 steps
-                return False
+                return "stuck", None
         else:
             last_action = action
             repeat_cnt = 0
         time.sleep(1.2)
 
-    return False
+    return "stuck", None
+
+# Confirmation evidence on the current page; compared before vs after the Apply click.
+NK_EVIDENCE_JS = r"""
+    const nkEvidence = () => {
+        const text = (document.body.innerText || '').toLowerCase();
+        const url = window.location.href.toLowerCase();
+        const ev = ["successfully applied", "applied successfully", "application sent", "you have applied"].filter(p => text.includes(p));
+        if (url.includes("saveapply") || url.includes("applyconfirmation")) ev.push("url:" + url.split('?')[0]);
+        if (document.title.toLowerCase().includes("apply confirmation")) ev.push("title:apply confirmation");
+        if (document.querySelector('.apply-message, [class*="apply-success"]')) ev.push("el:apply-success");
+        return ev;
+    };
+"""
 
 def apply_candidate(cand):
     company = cand['company']
@@ -370,8 +384,7 @@ def apply_candidate(cand):
     if comp_clean and comp_clean not in GENERIC_COMPANIES and comp_clean in recent_companies:
         print(f"[SKIP-7DAY-COMPANY-LIMIT] Already applied to '{company}' in past 7 days.")
         return False
-    m = re.search(r'-(\d{10,14})$', url)
-    jid = m.group(1) if m else ""
+    jid = job_id(url)
 
     failed_jobs = get_failed_jobs()
     if url in applied_ids or (jid and jid in applied_ids) or url in failed_jobs or (jid and jid in failed_jobs):
@@ -411,16 +424,19 @@ def apply_candidate(cand):
 
     # Verify full JD text before clicking Apply (unpaid / >2 YOE check)
     jd_text = run_js("(() => (document.querySelector('.styles_job-desc-container__txpYf, .jd-container, section[class*=\"job-desc\"]')?.innerText || document.body.innerText || '').slice(0, 4000))()")
-    if jd_text:
-        jd_ok, jd_reason = is_valid_fresher_job(title, cand.get('exp', ''), url, body_text=jd_text, company_name=company, salary_str=cand.get('sal', ''))
-        if not jd_ok:
-            print(f"[SKIP-JD-FILTER] [{company}] {title}: {jd_reason}")
-            record_failed_job(url, jid)
-            return False
+    if not jd_text:
+        print("[SKIP] JD text unavailable (page/JS timeout); not applying unfiltered.")
+        return False
+    jd_ok, jd_reason = is_valid_fresher_job(title, cand.get('exp', ''), url, body_text=jd_text, company_name=company, salary_str=cand.get('sal', ''), location=f"{cand['loc']} India" if cand.get('loc') else None)
+    if not jd_ok:
+        print(f"[SKIP-JD-FILTER] [{company}] {title}: {jd_reason}")
+        record_failed_job(url, jid)
+        return False
 
-    # Check apply button
+    # Check apply button (records the confirmation evidence already on the page before clicking)
     check_btn_js = """
     (() => {
+""" + NK_EVIDENCE_JS + """
         const text = document.body.innerText.toLowerCase();
         if (text.includes("you have already applied") || text.includes("already applied to this job")) {
             return JSON.stringify({ status: "ALREADY_APPLIED" });
@@ -435,77 +451,70 @@ def apply_candidate(cand):
         }
 
         const btnText = (applyBtn.innerText || '').trim();
+        const pre = nkEvidence();
 
         applyBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
         ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evt => {
             applyBtn.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
         });
         applyBtn.click();
-        return JSON.stringify({ status: "CLICKED_APPLY", text: btnText });
+        return JSON.stringify({ status: "CLICKED_APPLY", text: btnText, pre: pre });
     })()
     """
-    raw_btn = run_js(check_btn_js)
-    try: btn_info = json.loads(raw_btn)
-    except: btn_info = {}
+    guessed = []
+    config.begin_submit()
+    try:
+        raw_btn = run_js(check_btn_js)
+        try: btn_info = json.loads(raw_btn)
+        except: btn_info = {}
 
-    st = btn_info.get('status')
-    if st == "ALREADY_APPLIED":
-        print("Already applied previously.")
-        return False
-    elif st != "CLICKED_APPLY":
-        print(f"Apply button status: {st}. Skipping.")
-        record_failed_job(url, jid)
-        return False
+        st = btn_info.get('status')
+        if st == "ALREADY_APPLIED":
+            # Not in applied.csv (checked above): it was submitted earlier but never logged.
+            print("Already applied on Naukri but not in applied.csv; logging it as applied.")
+            config.log_application(company, title, url, 95.0, "applied", SOURCE, note="already applied on site (earlier submission was not logged)")
+            return False
+        elif st != "CLICKED_APPLY":
+            print(f"Apply button status: {st}. Skipping.")
+            if st == "COMPANY_SITE_EXTERNAL":
+                record_failed_job(url, jid)
+            return False
 
-    print("Clicked Apply. Checking for chatbot / drawer questions...")
-    time.sleep(2.0)
+        print("Clicked Apply. Checking for chatbot / drawer questions...")
+        time.sleep(2.0)
 
-    handle_chatbot_loop()
-    time.sleep(1.5)
-    solve_chrome_tab_otp(TAB_IDX, "Naukri")
-    time.sleep(1.0)
+        chat_status, question = handle_chatbot_loop(guessed)
+        if chat_status == "needs_answer":
+            print(f"Chatbot question has no truthful answer in config: {question!r}. Not submitting.")
+            config.log_application(company, title, url, 95.0, "needs_answer", SOURCE, note=question)
+            record_failed_job(url, jid)
+            return False
+        if chat_status == "stuck":
+            print("Chatbot loop stuck; application not completed.")
+            record_failed_job(url, jid)
+            return False
+        time.sleep(1.5)
+        solve_chrome_tab_otp(TAB_IDX, "Naukri")
+        time.sleep(1.0)
 
-    # Verification
-    verify_js = """
-    (() => {
-        const text = document.body.innerText.toLowerCase();
-        const url = window.location.href.toLowerCase();
-        const success = text.includes("successfully applied") || 
-                        text.includes("applied successfully") || 
-                        text.includes("application sent") || 
-                        text.includes("already applied") || 
-                        text.includes("you have applied") ||
-                        text.includes("applied on") ||
-                        text.includes("applied to") ||
-                        url.includes("saveapply") ||
-                        url.includes("applyconfirmation") ||
-                        document.title.toLowerCase().includes("apply confirmation") ||
-                        document.querySelector('.apply-message, .applied-message, .already-applied, [class*="apply-success"]') !== null;
-        return JSON.stringify({ confirmed: success });
-    })()
-    """
-    raw_ver = run_js(verify_js)
-    try: vinfo = json.loads(raw_ver)
-    except: vinfo = {}
+        # Verification: only confirmation evidence that was not on the page before the click counts
+        raw_ver = run_js("(() => {" + NK_EVIDENCE_JS + " return JSON.stringify({ ev: nkEvidence() }); })()")
+        try: vinfo = json.loads(raw_ver)
+        except: vinfo = {}
+        pre = btn_info.get('pre') or []
+        new_ev = [e for e in (vinfo.get('ev') or []) if e not in pre]
 
-    if vinfo.get('confirmed'):
-        today = datetime.now().strftime("%Y-%m-%d")
-        with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow([today, company, title, url, 95.0, "applied", "naukri_direct_applied"])
-        try:
-            with open(CANONICAL_CSV, 'a', encoding='utf-8', newline='') as f:
-                writer = csv.writer(f)
-                writer.writerow([today, company, title, url, 95.0, "applied", "naukri_direct_applied"])
-        except Exception:
-            pass
-        applied_ids, nk_today_count, total, _ = get_stats()
-        print(f"\n>>> SUCCESS! Logged [{company} - {title}] in applied.csv! Total: {total} / {TARGET_TOTAL} <<<\n")
-        return True
-    else:
+        if new_ev:
+            config.log_application(company, title, url, 95.0, "applied", SOURCE, note="; ".join(guessed)[:500])
+            applied_ids, nk_today_count, total, _ = get_stats()
+            print(f"\n>>> SUCCESS! Logged [{company} - {title}] in applied.csv ({', '.join(new_ev)}). Total: {total} / {TARGET_TOTAL} <<<\n")
+            return True
         print("Application confirmation receipt not detected.")
-        record_failed_job(url, jid)
+        if raw_ver:
+            record_failed_job(url, jid)
         return False
+    finally:
+        config.end_submit()
 
 def scan_query(query_url, applied_ids, seen_urls):
     chrome_tab_manager.set_tab_url(TAB_IDX, query_url)
@@ -556,8 +565,7 @@ def scan_query(query_url, applied_ids, seen_urls):
         if not u or u in seen_urls: continue
         seen_urls.add(u)
 
-        m = re.search(r'-(\d{10,14})$', u)
-        jid = m.group(1) if m else ""
+        jid = job_id(u)
         if not jid or jid in applied_ids or u in applied_ids:
             continue
 
@@ -566,14 +574,15 @@ def scan_query(query_url, applied_ids, seen_urls):
         exp_str = it['exp']
 
         # Strict fresher validation (Bottom limit = 0, Upper limit <= 2, Posted <= 48 hours, Not unpaid)
-        is_fresher, reason = is_valid_fresher_job(it['title'], exp_str, u, it.get('date', ''), company_name=it['company'], salary_str=it.get('sal', ''))
+        is_fresher, reason = is_valid_fresher_job(it['title'], exp_str, u, it.get('date', ''), company_name=it['company'], salary_str=it.get('sal', ''), location=f"{it['loc']} India" if it.get('loc') else None)
         if not is_fresher:
             continue
 
-        if any(mnc in comp_lower for mnc in MNC_BLACKLIST): continue
+        # whole-word matches ('ey' must not match 'Key', 'site' must not match 'Website')
+        if any(_has_term(comp_lower, mnc) for mnc in MNC_BLACKLIST): continue
         if any(sb in title_lower for sb in SENIOR_BLACKLIST): continue
-        if any(db in title_lower for db in DOMAIN_BLACKLIST): continue
-        if any(db in comp_lower for db in DOMAIN_BLACKLIST): continue
+        if any(_has_term(title_lower, db) for db in DOMAIN_BLACKLIST): continue
+        if any(_has_term(comp_lower, db) for db in DOMAIN_BLACKLIST): continue
         if not any(ta in title_lower for ta in TECH_ALLOWLIST): continue
 
         valid.append(it)
@@ -582,13 +591,8 @@ def scan_query(query_url, applied_ids, seen_urls):
 QUERY_COOLDOWN_FILE = '/tmp/naukri_query_cooldown.json'
 
 def load_query_cooldown():
-    if os.path.exists(QUERY_COOLDOWN_FILE):
-        try:
-            with open(QUERY_COOLDOWN_FILE, 'r') as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    cd = config.load_json(QUERY_COOLDOWN_FILE, {})
+    return cd if isinstance(cd, dict) else {}
 
 def save_query_cooldown(cd):
     try:
@@ -598,7 +602,6 @@ def save_query_cooldown(cd):
         pass
 
 def main():
-    start_ts = time.time()
     applied_ids, nk_today_count, total, _ = get_stats()
     print("=== Naukri Strict Fast Runner Started ===")
     print(f"Current Cumulative Applied: {total} / {TARGET_TOTAL}")
@@ -614,8 +617,8 @@ def main():
     print(f"Active uncooled Naukri queries: {len(active_queries)} / {len(QUERIES)}")
 
     for q in active_queries:
-        if time.time() - start_ts > 68:
-            print("Reached 68s soft rotation budget for Naukri; exiting cleanly.")
+        if time_left() < MIN_START_LEFT:
+            print(f"Less than {MIN_START_LEFT}s of the {STAGE_BUDGET}s Naukri stage left; exiting cleanly.")
             break
         applied_ids, nk_today_count, total, _ = get_stats()
         if nk_today_count >= MAX_NK_TODAY or total >= TARGET_TOTAL:
@@ -631,8 +634,8 @@ def main():
 
         added_here = 0
         for c in candidates:
-            if time.time() - start_ts > 68:
-                print("Reached 68s soft rotation budget for Naukri; exiting cleanly.")
+            if time_left() < MIN_START_LEFT:
+                print(f"Less than {MIN_START_LEFT}s of the {STAGE_BUDGET}s Naukri stage left; exiting cleanly.")
                 break
             applied_ids, nk_today_count, total, _ = get_stats()
             if nk_today_count >= MAX_NK_TODAY or total >= TARGET_TOTAL:
@@ -643,7 +646,7 @@ def main():
             if applied_ok:
                 added_here += 1
                 time.sleep(1.2)
-        if added_here == 0:
+        if added_here == 0 and time_left() >= MIN_START_LEFT:  # don't cool a query whose candidates weren't tried
             cooldowns[q] = time.time()
             save_query_cooldown(cooldowns)
 

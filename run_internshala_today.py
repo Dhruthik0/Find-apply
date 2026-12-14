@@ -12,14 +12,23 @@ from experience_filter import is_valid_fresher_job
 from otp_helper import solve_chrome_tab_otp
 import chrome_tab_manager
 import config
+import form_answers
 
 APPLIED_CSV = config.APPLIED_CSV
-CANONICAL_CSV = config.CANONICAL_CSV
 TARGET_TOTAL = config.TARGET_TOTAL
 MAX_INTERNSHALA_TODAY = 80
 TAB_IDX = 10
 FAILED_FILE = '/tmp/failed_internshala_jobs.json'
+SOURCE = "internshala_direct_applied"
 C = config.CANDIDATE
+
+STAGE_BUDGET = 150     # orchestrator stage timeout (SIGTERM) for Internshala
+MIN_START_LEFT = 45    # don't start a new candidate with less than this left
+START_TS = time.time()
+
+
+def time_left():
+    return STAGE_BUDGET - (time.time() - START_TS)
 
 GENERIC_COMPANIES = {'confidential', 'companynameconfidential', 'techstartup', 'companyname', 'clientof', 'hiringfor'}
 
@@ -100,24 +109,11 @@ def navigate(url):
 
 
 def get_failed_jobs():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE, 'r', encoding='utf-8') as f:
-                return set(json.load(f))
-        except Exception:
-            return set()
-    return set()
+    return config.load_failed(FAILED_FILE)
 
 
 def record_failed_job(u):
-    failed = get_failed_jobs()
-    if u:
-        failed.add(u)
-    try:
-        with open(FAILED_FILE, 'w', encoding='utf-8') as f:
-            json.dump(list(failed), f)
-    except Exception:
-        pass
+    config.record_failed(FAILED_FILE, u)
 
 
 def get_stats():
@@ -212,7 +208,11 @@ def apply_job(item):
                 const s = (f.src || '').toLowerCase();
                 return s.includes('recaptcha/api2/bframe') || s.includes('hcaptcha.com/box') || s.includes('challenges.cloudflare.com');
             });
-        const alreadyApplied = low.includes('already applied') || low.includes('you have already applied');
+        // Already applied to THIS job: no Apply button on the page, and the page says so
+        // (a bare "already applied" can be a badge on a similar-jobs card).
+        const hasApplyBtn = !!document.querySelector('#apply_now_button, .top_apply_now_cta, .apply_now_button');
+        const appliedEl = Array.from(document.querySelectorAll('button, a, span, div')).some(e => (e.innerText || '').trim().toLowerCase() === 'already applied');
+        const alreadyApplied = !hasApplyBtn && (low.includes('you have already applied') || appliedEl);
         return JSON.stringify({
             hasCaptcha: hasCaptcha,
             alreadyApplied: alreadyApplied,
@@ -230,17 +230,20 @@ def apply_job(item):
         print("[CAPTCHA] Security check detected on Internshala. Skipping.")
         return False
     if info.get('alreadyApplied'):
-        print("  -> Already applied on Internshala.")
-        record_failed_job(url)
+        # Not in applied.csv (main() filters those): it was submitted earlier but never logged.
+        print("  -> Already applied on Internshala but not in applied.csv; logging it as applied.")
+        config.log_application(company, title, url, 96.0, "applied", SOURCE, note="already applied on site (earlier submission was not logged)")
         return False
 
     jd_text = info.get('jd', '')
-    if jd_text:
-        ok, reason = is_valid_fresher_job(title, exp_str=exp, url=url, date_str=posted, body_text=jd_text, company_name=company, salary_str=stipend)
-        if not ok:
-            print(f"  [SKIP-JD] {reason}")
-            record_failed_job(url)
-            return False
+    if not jd_text:
+        print("  [SKIP] JD text unavailable (page/JS timeout); not applying unfiltered.")
+        return False
+    ok, reason = is_valid_fresher_job(title, exp_str=exp, url=url, date_str=posted, body_text=jd_text, company_name=company, salary_str=stipend)
+    if not ok:
+        print(f"  [SKIP-JD] {reason}")
+        record_failed_job(url)
+        return False
 
     # Click Apply Now
     clicked = run_js(r'''(() => {
@@ -251,7 +254,6 @@ def apply_job(item):
     })()''')
     if clicked != 'CLICKED':
         print("  -> Apply Now button not found.")
-        record_failed_job(url)
         return False
     time.sleep(2.5)
 
@@ -262,123 +264,161 @@ def apply_job(item):
 
     # Check if external redirect or login prompt
     curr_url = run_js('window.location.href')
+    if not curr_url:
+        print("  -> Could not read the page URL (JS timeout). Skipping.")
+        return False
     if 'internshala.com' not in curr_url.lower():
         print(f"  -> Redirected to external URL ({curr_url[:60]}). Skipping.")
         record_failed_job(url)
         return False
 
-    # Fill Internshala application modal/form
-    cover_js = json.dumps(COVER_LETTER)
-    fill_js = f'''(() => {{
-        const radios = document.querySelectorAll('input[type="radio"]');
-        radios.forEach(r => {{
-            const lbl = (r.closest('label, div')?.innerText || '').toLowerCase();
-            const val = (r.value || '').toLowerCase();
-            if (val === 'yes' || lbl.includes('yes') || lbl.includes('immediately')) {{
-                r.click();
-            }}
-        }});
-
-        const cbs = document.querySelectorAll('input[type="checkbox"]');
-        cbs.forEach(c => {{
-            const val = (c.value || '').toLowerCase();
-            const lbl = (c.closest('label, div')?.innerText || '').toLowerCase();
-            if (!c.checked && (val.includes('btech') || lbl.includes('btech') || lbl.includes('b.tech') || lbl.includes('confirm') || lbl.includes('available') || lbl.includes('yes'))) {{
-                c.click();
-            }}
-        }});
-
-        const textareas = document.querySelectorAll('textarea');
-        textareas.forEach(t => {{
-            if (!t.value || t.value.trim().length === 0) {{
-                const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-                if (nativeSetter) nativeSetter.call(t, {cover_js});
-                else t.value = {cover_js};
-                t.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                t.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            }}
-        }});
-
-        const textInputs = document.querySelectorAll('input[type="text"], input[type="number"]');
-        textInputs.forEach(inp => {{
-            if (inp.offsetWidth > 0 && (!inp.value || inp.value.trim() === '')) {{
-                const q = (inp.closest('div, label')?.innerText || inp.placeholder || '').toLowerCase();
-                let val = {json.dumps(C['experience_years'])};
-                if (q.includes('ctc') || q.includes('salary') || q.includes('stipend')) val = {json.dumps(C['expected_ctc_inr'])};
-                else if (q.includes('github') || q.includes('portfolio') || q.includes('link')) val = {json.dumps(C['github_url'])};
-                else if (q.includes('linkedin')) val = {json.dumps(C['linkedin_url'])};
-                else if (q.includes('city') || q.includes('location')) val = {json.dumps(C['city'])};
-                else if (inp.type === 'text') val = 'Yes';
-                const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                if (nativeSetter) nativeSetter.call(inp, val);
-                else inp.value = val;
-                inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            }}
-        }});
+    # Fill Internshala application modal/form from config facts (__JA.answer), then submit.
+    # Returns {action: 'SUBMITTED_CLICKED'|'NO_SUBMIT'|'needs_answer', q, guessed, pre}.
+    fill_js = form_answers.ANSWER_JS + r'''(() => {
+        const COVER = __COVER__;
+        const evidence = () => {
+            const text = (document.body.innerText || '').toLowerCase();
+            const ev = ['application submitted successfully', 'your application has been submitted', 'applied successfully'].filter(p => text.includes(p));
+            if (document.querySelector('#application_submitted_modal, .application_submitted')) ev.push('el:application_submitted');
+            return ev;
+        };
+        const visible = el => el.offsetWidth > 0 || el.offsetHeight > 0;
+        const labelOf = el => {
+            const l = (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')) || el.closest('label');
+            return ((l && l.innerText) || el.getAttribute('aria-label') || el.value || '').trim();
+        };
+        // Question text: the input's own label, else the nearest ancestor holding the whole group
+        // and some text besides the option labels.
+        const questionOf = (g, optLabels) => {
+            g = [].concat(g);
+            const el = g[0];
+            if (!optLabels) {
+                const own = (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')?.innerText) || el.closest('label')?.innerText || el.getAttribute('aria-label') || el.placeholder || '';
+                if (own.trim()) return own.replace(/\s+/g, ' ').trim().slice(0, 400);
+            }
+            const strip = t => { (optLabels || []).forEach(o => { if (o) t = t.split(o).join(' '); }); return t.replace(/\s+/g, ' ').trim(); };
+            let b = el.parentElement;
+            while (b && b !== document.body && (!g.every(i => b.contains(i)) || !strip(b.innerText || ''))) b = b.parentElement;
+            return b ? strip(b.innerText || '').slice(0, 400) : '';
+        };
+        const required = (el, q) => el.required || el.getAttribute('aria-required') === 'true' || q.includes('*');
+        const setVal = (el, val, proto) => {
+            const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (nativeSetter) nativeSetter.call(el, val); else el.value = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        const needs = q => JSON.stringify({ action: 'needs_answer', q: q, guessed: __JA.guessed });
 
         const sub = document.querySelector('#submit, input[type="submit"]') ||
                     Array.from(document.querySelectorAll('button')).find(x => ['submit', 'submit application'].includes((x.innerText || '').toLowerCase().trim()) && x.offsetWidth > 0);
-        if (sub) {{
+        const root = (sub && sub.closest('form')) || document;
+
+        // Radios and checkbox groups: one question per input name; pick the option whose own label is the answer
+        const groups = {};
+        Array.from(root.querySelectorAll('input[type="radio"], input[type="checkbox"]')).forEach(i => {
+            const k = i.type + ':' + (i.name || i.id);
+            (groups[k] = groups[k] || []).push(i);
+        });
+        for (const k of Object.keys(groups)) {
+            const g = groups[k];
+            if (g.some(i => i.checked)) continue;   // already answered
+            const labels = g.map(labelOf);
+            let target = null, q;
+            if (g.length === 1 && g[0].type === 'checkbox') {
+                q = questionOf(g[0]);
+                if (__JA.answer(q, ['Yes', 'No']) === 'Yes') target = g[0];
+            } else {
+                q = questionOf(g, labels);
+                const ans = __JA.answer(q, labels);
+                if (ans === null) { if (required(g[0], q)) return needs(q); continue; }
+                target = g[labels.indexOf(ans)] || null;
+            }
+            if (target && !target.checked) target.click();
+        }
+
+        // Textareas: the cover letter / "why should you be hired" box gets the cover letter, others __JA
+        for (const t of Array.from(root.querySelectorAll('textarea'))) {
+            if (t.value && t.value.trim().length) continue;
+            const q = questionOf(t);
+            const val = /cover letter|why should (you|we) be hired|why should we hire/i.test(q) ? COVER : __JA.answer(q, []);
+            if (val === null) { if (required(t, q)) return needs(q); continue; }
+            setVal(t, val, window.HTMLTextAreaElement.prototype);
+        }
+
+        for (const inp of Array.from(root.querySelectorAll('input[type="text"], input[type="number"]'))) {
+            if (!visible(inp) || (inp.value && inp.value.trim() !== '')) continue;
+            const q = questionOf(inp);
+            const val = __JA.answer(q, [], inp.type === 'number' ? 'number' : undefined);
+            if (val === null) { if (required(inp, q)) return needs(q); continue; }
+            setVal(inp, val, window.HTMLInputElement.prototype);
+        }
+
+        if (sub) {
+            const pre = evidence();
             sub.click();
-            return 'SUBMITTED_CLICKED';
-        }}
-        return 'NO_SUBMIT';
-    }})()'''
-    sub_res = run_js(fill_js)
-    if sub_res != 'SUBMITTED_CLICKED':
-        print(f"  -> Form could not find submit button ({sub_res}).")
-        record_failed_job(url)
-        return False
+            return JSON.stringify({ action: 'SUBMITTED_CLICKED', guessed: __JA.guessed, pre: pre });
+        }
+        return JSON.stringify({ action: 'NO_SUBMIT', guessed: __JA.guessed });
+    })()'''.replace('__COVER__', json.dumps(COVER_LETTER))
 
-    time.sleep(3.5)
-    solve_chrome_tab_otp(TAB_IDX, "Internshala")
-
-    ver_raw = run_js(r'''(() => {
-        const text = (document.body.innerText || '').toLowerCase();
-        const success = text.includes('application submitted successfully') ||
-                        text.includes('your application has been submitted') ||
-                        text.includes('applied successfully') ||
-                        text.includes('already applied') ||
-                        !!document.querySelector('#application_submitted_modal, .application_submitted, .already_applied_badge');
-        return JSON.stringify({ success: success, snippet: text.slice(0, 150).replace(/\s+/g, ' ') });
-    })()''')
+    config.begin_submit()
     try:
-        vdict = json.loads(ver_raw)
-        if isinstance(vdict, str):
-            vdict = json.loads(vdict)
-    except Exception:
-        vdict = {}
-
-    if vdict.get('success'):
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        row = [today_str, company, title, url, 96.0, "applied", "internshala_direct_applied"]
-        with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-            csv.writer(f).writerow(row)
         try:
-            with open(CANONICAL_CSV, 'a', encoding='utf-8', newline='') as f:
-                csv.writer(f).writerow(row)
+            fres = json.loads(run_js(fill_js))
         except Exception:
-            pass
-        _, today_cnt, total, _ = get_stats()
-        print(f"  >>> SUCCESS: [{company} - {title}] LOGGED! Total: {total} / {TARGET_TOTAL} | Internshala Today: {today_cnt} / {MAX_INTERNSHALA_TODAY} <<<")
-        return True
+            fres = {}
+        action = fres.get('action')
+        guessed = fres.get('guessed') or []
+        if action == 'needs_answer':
+            q = fres.get('q', '')
+            print(f"  -> Required question has no truthful answer in config: {q[:100]!r}. Not submitting.")
+            config.log_application(company, title, url, 96.0, "needs_answer", SOURCE, note=q)
+            record_failed_job(url)
+            return False
+        if action != 'SUBMITTED_CLICKED':
+            print(f"  -> Form could not find submit button ({action}).")
+            if action == 'NO_SUBMIT':
+                record_failed_job(url)
+            return False
 
-    print(f"  -> Confirmation not verified ({vdict.get('snippet', '')[:100]}).")
-    record_failed_job(url)
-    return False
+        time.sleep(3.5)
+        solve_chrome_tab_otp(TAB_IDX, "Internshala")
+
+        ver_raw = run_js(r'''(() => {
+            const text = (document.body.innerText || '').toLowerCase();
+            const ev = ['application submitted successfully', 'your application has been submitted', 'applied successfully'].filter(p => text.includes(p));
+            if (document.querySelector('#application_submitted_modal, .application_submitted')) ev.push('el:application_submitted');
+            return JSON.stringify({ ev: ev, snippet: text.slice(0, 150).replace(/\s+/g, ' ') });
+        })()''')
+        try:
+            vdict = json.loads(ver_raw)
+            if isinstance(vdict, str):
+                vdict = json.loads(vdict)
+        except Exception:
+            vdict = {}
+
+        pre = fres.get('pre') or []
+        new_ev = [e for e in (vdict.get('ev') or []) if e not in pre]
+        if new_ev:
+            config.log_application(company, title, url, 96.0, "applied", SOURCE, note="; ".join(guessed)[:500])
+            _, today_cnt, total, _ = get_stats()
+            print(f"  >>> SUCCESS: [{company} - {title}] LOGGED! Total: {total} / {TARGET_TOTAL} | Internshala Today: {today_cnt} / {MAX_INTERNSHALA_TODAY} <<<")
+            return True
+
+        print(f"  -> Confirmation not verified ({vdict.get('snippet', '')[:100]}).")
+        if ver_raw:
+            record_failed_job(url)
+        return False
+    finally:
+        config.end_submit()
 
 
 QUERY_COOLDOWN_FILE = '/tmp/internshala_query_cooldown.json'
 
 def load_query_cooldown():
-    if os.path.exists(QUERY_COOLDOWN_FILE):
-        try:
-            with open(QUERY_COOLDOWN_FILE, 'r') as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    cd = config.load_json(QUERY_COOLDOWN_FILE, {})
+    return cd if isinstance(cd, dict) else {}
 
 def save_query_cooldown(cd):
     try:
@@ -448,6 +488,10 @@ def main():
         if today_cnt >= MAX_INTERNSHALA_TODAY or total >= TARGET_TOTAL:
             break
 
+        if time_left() < MIN_START_LEFT:
+            print(f"Less than {MIN_START_LEFT}s of the {STAGE_BUDGET}s Internshala stage left; exiting cleanly.")
+            break
+
         if not http_ok:
             print(f"\nScanning listing (Chrome fallback): {l_url}")
             navigate(l_url)
@@ -480,14 +524,27 @@ def main():
 
         added_here = 0
         for c in qualifying:
+            if time_left() < MIN_START_LEFT:
+                print(f"Less than {MIN_START_LEFT}s of the {STAGE_BUDGET}s Internshala stage left; exiting cleanly.")
+                return
             applied, today_cnt, total, recent_companies = get_stats()
             if today_cnt >= MAX_INTERNSHALA_TODAY or total >= TARGET_TOTAL:
                 return
+            # Re-check the 7-day company rule: an earlier job in this list may have been from the same company.
+            # (get_stats re-reads applied.csv, and recent_companies is also updated in memory after each apply.)
+            comp_clean = re.sub(r'[^a-z0-9]', '', c.get('company', '').lower().strip())
+            if comp_clean and comp_clean not in GENERIC_COMPANIES and comp_clean in recent_companies:
+                print(f"[SKIP-7DAY-COMPANY-LIMIT] Already applied to '{c.get('company')}' in past 7 days.")
+                continue
+            if (c.get('href') or '').rstrip('/') in applied:
+                continue
             if apply_job(c):
                 added_here += 1
+                if comp_clean:
+                    recent_companies.add(comp_clean)
             time.sleep(1.2)
 
-        if added_here == 0:
+        if added_here == 0 and time_left() >= MIN_START_LEFT:
             cooldowns[l_url] = time.time()
             save_query_cooldown(cooldowns)
 

@@ -10,6 +10,7 @@ from experience_filter import is_valid_fresher_job
 from otp_helper import solve_chrome_tab_otp
 import chrome_tab_manager
 import config
+import form_answers
 
 APPLIED_CSV = config.APPLIED_CSV
 CANONICAL_CSV = config.CANONICAL_CSV
@@ -45,11 +46,7 @@ QUERIES = [
 COOLDOWN_FILE = '/tmp/indeed_query_cooldown.json'
 
 def load_cooldowns():
-    if os.path.exists(COOLDOWN_FILE):
-        try:
-            with open(COOLDOWN_FILE, 'r') as f: return json.load(f)
-        except Exception: pass
-    return {}
+    return config.load_json(COOLDOWN_FILE, {})
 
 def save_cooldowns(cd):
     try:
@@ -62,26 +59,13 @@ def run_js(js_code, timeout=20):
 
 
 def get_failed_jobs():
-    if os.path.exists(FAILED_FILE):
-        try:
-            with open(FAILED_FILE, 'r', encoding='utf-8') as f:
-                return set(json.load(f))
-        except Exception:
-            return set()
-    return set()
+    return config.load_failed(FAILED_FILE)
 
 
 def record_failed_job(u, jk=""):
-    failed = get_failed_jobs()
-    if u:
-        failed.add(u)
-    if jk:
-        failed.add(jk)
-    try:
-        with open(FAILED_FILE, 'w', encoding='utf-8') as f:
-            json.dump(list(failed), f)
-    except Exception:
-        pass
+    for k in (u, jk):
+        if k:
+            config.record_failed(FAILED_FILE, k)
 
 
 def get_stats():
@@ -117,9 +101,10 @@ def get_stats():
     return applied, today_cnt, total, recent_companies
 
 
+# One SmartApply step. Fields are answered by __JA.answer (form_answers.ANSWER_JS is prepended at run time).
 SMART_APPLY_SOLVER_JS = r"""
 (() => {
-    const C = __CANDIDATE_JSON__;
+    const out = (o) => { o.guessed = __JA.guessed; return JSON.stringify(o); };
     try {
         const bodyText = (document.body.innerText || '').toLowerCase();
         const url = window.location.href.toLowerCase();
@@ -131,10 +116,10 @@ SMART_APPLY_SOLVER_JS = r"""
                                const s = (f.src || "").toLowerCase();
                                return s.includes("recaptcha/api2/bframe") || s.includes("hcaptcha.com/box") || s.includes("challenges.cloudflare.com");
                            });
-        if (hasCaptcha) return JSON.stringify({ action: "captcha_skip" });
+        if (hasCaptcha) return out({ action: "captcha_skip" });
 
         if (url.includes('post-apply') || bodyText.includes('your application has been submitted') || bodyText.includes('application submitted')) {
-            return JSON.stringify({ action: "submitted" });
+            return out({ action: "submitted" });
         }
 
         const submitBtn = Array.from(document.querySelectorAll("button, a")).find(b => {
@@ -144,27 +129,34 @@ SMART_APPLY_SOLVER_JS = r"""
         if (submitBtn) {
             submitBtn.scrollIntoView({ behavior: "instant", block: "center" });
             submitBtn.click();
-            return JSON.stringify({ action: "clicked_submit" });
+            return out({ action: "clicked_submit" });
         }
 
-        const inputs = Array.from(document.querySelectorAll("input, textarea")).filter(i => i.type !== "hidden" && i.type !== "radio" && i.type !== "checkbox" && i.type !== "file");
+        const txt = el => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+        const labelOf = el => {
+            const l = txt(el.labels && el.labels[0]) || (el.getAttribute('aria-label') || '').trim();
+            if (l) return l;
+            const fs = el.closest('fieldset');
+            const lg = fs && fs.querySelector('legend');
+            if (lg) return txt(lg);
+            for (let p = el.parentElement, i = 0; p && i < 4; p = p.parentElement, i++) {
+                const t = txt(p);
+                if (t) return t.slice(0, 300);
+            }
+            return el.placeholder || '';
+        };
+        const optLabel = r => txt((r.id && document.querySelector('label[for="' + CSS.escape(r.id) + '"]')) || r.closest('label')) || (r.getAttribute('aria-label') || '').trim() || r.value || '';
+        // Indeed marks optional questions "(optional)"; everything else is treated as required
+        const isReq = (el, q) => el.required || el.getAttribute('aria-required') === 'true' || (!!q && !/optional/i.test(q));
+        let needs = null;
+        const need = (el, q) => { if (!needs && isReq(el, q)) needs = q || 'unlabelled required field'; };
+
+        const inputs = Array.from(document.querySelectorAll("input, textarea")).filter(i => i.type !== "hidden" && i.type !== "radio" && i.type !== "checkbox" && i.type !== "file" && i.type !== "search" && i.type !== "submit" && i.type !== "button");
         inputs.forEach(inp => {
             if (inp.value && inp.value.trim() !== "") return;
-            const label = (inp.getAttribute('aria-label') || inp.closest('label, div')?.innerText || '').toLowerCase();
-            let val = C.experience_years || "1";
-            if (label.includes("year") || label.includes("experience")) val = C.experience_years;
-            else if (label.includes("notice")) val = C.notice_period_days;
-            else if (label.includes("salary") || label.includes("ctc")) val = C.expected_ctc_inr;
-            else if (label.includes("city") || label.includes("location")) val = C.city;
-            else if (label.includes("github") || label.includes("portfolio")) val = C.github_url;
-            else if (label.includes("linkedin")) val = C.linkedin_url;
-            else if (inp.tagName.toLowerCase() === "textarea") {
-                val = C.summary;
-            } else if (inp.type === "number") {
-                val = C.experience_years;
-            } else {
-                val = "Yes";
-            }
+            const q = labelOf(inp);
+            const val = __JA.answer(q, [], inp.type === "number" || inp.inputMode === "numeric" ? 'number' : undefined);
+            if (val === null) { need(inp, q); return; }
             const nativeSetter = Object.getOwnPropertyDescriptor(
                 inp instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype,
                 "value"
@@ -183,35 +175,48 @@ SMART_APPLY_SOLVER_JS = r"""
             radioGroups[name].push(r);
         });
         Object.values(radioGroups).forEach(group => {
-            if (!group.some(r => r.checked)) {
-                let target = group.find(r => {
-                    const l = (r.labels && r.labels[0] ? r.labels[0].innerText : r.value || '').toLowerCase();
-                    const q = (r.closest('fieldset, div')?.innerText || '').toLowerCase();
-                    if (q.includes('visa') || q.includes('sponsor')) return l.includes('no');
-                    return l.includes("yes") || l.includes("immediate") || l.includes("authorized");
-                }) || group[0];
-                target.click();
+            if (group.some(r => r.checked)) return;
+            const labels = group.map(optLabel);
+            const fs = group[0].closest('fieldset');
+            let q = fs ? (txt(fs.querySelector('legend')) || (fs.getAttribute('aria-label') || '').trim()) : '';
+            if (!q) {
+                let box = group[0].parentElement;
+                while (box && box !== document.body && !group.every(r => box.contains(r))) box = box.parentElement;
+                if (box && box !== document.body) {
+                    const rest = labels.reduce((t, l) => t.replace(l, ''), txt(box)).trim();
+                    q = rest.length > 2 || !box.parentElement ? txt(box) : txt(box.parentElement);
+                }
             }
+            const a = __JA.answer(q, labels);
+            const target = a === null ? null : group[labels.indexOf(a)];
+            if (!target) { need(group[0], q); return; }
+            target.click();
         });
 
         const selects = Array.from(document.querySelectorAll("select"));
         selects.forEach(sel => {
             if (sel.value && sel.value !== "" && !sel.value.toLowerCase().includes("select")) return;
-            let opts = Array.from(sel.options);
-            let opt = opts.find(o => /yes|immediate|india|bachelor/i.test(o.text)) || (opts.length > 1 ? opts[1] : null);
-            if (opt) {
-                sel.value = opt.value;
-                sel.dispatchEvent(new Event('change', { bubbles: true }));
-            }
+            const opts = Array.from(sel.options);
+            const q = labelOf(sel);
+            const a = __JA.answer(q, opts.map(o => o.text.trim()));
+            const opt = a === null ? null : opts.find(o => o.text.trim() === a);
+            if (!opt) { need(sel, q); return; }
+            sel.value = opt.value;
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
         });
 
+        // Checkboxes: tick only when the answer to the label is Yes
         const cbs = Array.from(document.querySelectorAll("input[type='checkbox']:not(:checked)"));
         cbs.forEach(cb => {
-            const lbl = (cb.closest('label, div')?.innerText || '').toLowerCase();
-            if (lbl.includes('agree') || lbl.includes('consent') || lbl.includes('confirm') || lbl.includes('term') || lbl.includes('yes')) {
-                cb.click();
-            }
+            const fs = cb.closest('fieldset');
+            const legend = fs ? txt(fs.querySelector('legend')) : '';
+            const q = ((legend ? legend + ' ' : '') + optLabel(cb)).trim();
+            const a = __JA.answer(q, ["Yes", "No"]);
+            if (a === "Yes") cb.click();
+            else if (a === null) need(cb, q);
         });
+
+        if (needs) return out({ action: "needs_answer", q: needs });
 
         const continueBtn = Array.from(document.querySelectorAll("button, a")).find(b => {
             const t = (b.innerText || '').trim().toLowerCase();
@@ -220,15 +225,15 @@ SMART_APPLY_SOLVER_JS = r"""
         if (continueBtn) {
             continueBtn.scrollIntoView({ behavior: "instant", block: "center" });
             continueBtn.click();
-            return JSON.stringify({ action: "clicked_continue" });
+            return out({ action: "clicked_continue" });
         }
 
-        return JSON.stringify({ action: "no_action" });
+        return out({ action: "no_action" });
     } catch(e) {
-        return JSON.stringify({ action: "error", error: e.message });
+        return out({ action: "error", error: e.message });
     }
 })();
-""".replace("__CANDIDATE_JSON__", json.dumps(C))
+"""
 
 
 def apply_candidate(cand):
@@ -280,6 +285,9 @@ def apply_candidate(cand):
             chk = json.loads(chk)
     except Exception:
         chk = {}
+    if not isinstance(chk, dict) or not chk:
+        print("  -> Job page not read (no result); skipping without recording.")
+        return False
 
     if chk.get('hasCaptcha'):
         print("[CAPTCHA] Security check detected on Indeed. Skipping immediately.")
@@ -293,17 +301,18 @@ def apply_candidate(cand):
         record_failed_job(url, jk)
         return False
     if not chk.get('hasApplyNow'):
-        print("  -> No direct Apply Now button found.")
-        record_failed_job(url, jk)
+        print("  -> No direct Apply Now button found (not recorded; may be a slow load).")
         return False
 
     jd_text = chk.get('jd', '')
-    if jd_text:
-        ok, reason = is_valid_fresher_job(title, "", url, body_text=jd_text, company_name=company, salary_str=sal)
-        if not ok:
-            print(f"  [SKIP-JD] {reason}")
-            record_failed_job(url, jk)
-            return False
+    if not jd_text:
+        print("  -> Job description empty; not applying unfiltered.")
+        return False
+    ok, reason = is_valid_fresher_job(title, "", url, body_text=jd_text, company_name=company, salary_str=sal)
+    if not ok:
+        print(f"  [SKIP-JD] {reason}")
+        record_failed_job(url, jk)
+        return False
 
     run_js(r'''(() => {
         const applyBtn = Array.from(document.querySelectorAll("button, a, [role='button']")).find(b => {
@@ -317,63 +326,86 @@ def apply_candidate(cand):
     })()''')
     time.sleep(2.5)
 
-    for step in range(1, 9):
-        raw_sol = run_js(SMART_APPLY_SOLVER_JS)
-        try:
-            sol = json.loads(raw_sol)
-            if isinstance(sol, str):
-                sol = json.loads(sol)
-        except Exception:
-            sol = {}
-        act = sol.get("action")
-        print(f"  [SmartApply Step {step}] {act}")
-        if act == "captcha_skip":
-            print("  [CAPTCHA] Detected inside SmartApply. Skipping immediately.")
-            return False
-        elif act == "submitted":
-            break
-        elif act == "clicked_submit":
-            time.sleep(3.5)
-            break
-        elif act == "clicked_continue":
-            time.sleep(2.0)
-        else:
-            time.sleep(1.5)
-
-    solve_chrome_tab_otp(TAB_IDX, "Indeed")
-
-    verify_raw = run_js(r'''(() => {
-        const url = window.location.href.toLowerCase();
-        const text = (document.body.innerText || '').toLowerCase();
-        const title = (document.title || '').toLowerCase();
-        return JSON.stringify({
-            confirmed: url.includes('post-apply') || text.includes('your application has been submitted') || text.includes('application submitted') || title.includes('submitted')
-        });
-    })()''')
+    solver_js = form_answers.ANSWER_JS + SMART_APPLY_SOLVER_JS
+    guessed = []
+    clicked_submit = False
     try:
-        vinfo = json.loads(verify_raw)
-        if isinstance(vinfo, str):
-            vinfo = json.loads(vinfo)
-    except Exception:
-        vinfo = {}
+        for step in range(1, 9):
+            config.begin_submit()  # the step may click Submit; the window is kept open only if it did
+            raw_sol = run_js(solver_js)
+            try:
+                sol = json.loads(raw_sol)
+                if isinstance(sol, str):
+                    sol = json.loads(sol)
+            except Exception:
+                sol = {}
+            if not isinstance(sol, dict):
+                sol = {}
+            act = sol.get("action")
+            if act != "clicked_submit":
+                config.end_submit()
+            for g in sol.get("guessed") or []:
+                if g not in guessed:
+                    guessed.append(g)
+            print(f"  [SmartApply Step {step}] {act}")
+            if act == "captcha_skip":
+                print("  [CAPTCHA] Detected inside SmartApply. Skipping immediately.")
+                return False
+            elif act == "needs_answer":
+                q = sol.get("q", "")
+                print(f"  [NEEDS-ANSWER] {q}")
+                config.log_application(company, title, url, 98.0, "needs_answer", "indeed_easy_applied", note=q[:500])
+                record_failed_job(url, jk)
+                return False
+            elif act == "submitted":
+                break
+            elif act == "clicked_submit":
+                clicked_submit = True
+                time.sleep(3.5)
+                break
+            elif act == "clicked_continue":
+                time.sleep(2.0)
+            else:
+                time.sleep(1.5)
 
-    if vinfo.get('confirmed'):
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        row = [today_str, company, title, url, 98.0, "applied", "indeed_easy_applied"]
-        with open(APPLIED_CSV, 'a', encoding='utf-8', newline='') as f:
-            csv.writer(f).writerow(row)
+        if not clicked_submit:
+            if act == "submitted":
+                print("  -> Page already shows a submitted application (no submit click by us); not logging.")
+                record_failed_job(url, jk)
+            else:
+                print("  -> Submit button never reached; not recorded.")
+            return False
+
+        solve_chrome_tab_otp(TAB_IDX, "Indeed")
+
+        verify_raw = run_js(r'''(() => {
+            const url = window.location.href.toLowerCase();
+            const text = (document.body.innerText || '').toLowerCase();
+            const title = (document.title || '').toLowerCase();
+            return JSON.stringify({
+                confirmed: url.includes('post-apply') || text.includes('your application has been submitted') || text.includes('application submitted') || title.includes('submitted')
+            });
+        })()''')
         try:
-            with open(CANONICAL_CSV, 'a', encoding='utf-8', newline='') as f:
-                csv.writer(f).writerow(row)
+            vinfo = json.loads(verify_raw)
+            if isinstance(vinfo, str):
+                vinfo = json.loads(vinfo)
         except Exception:
-            pass
-        _, today_cnt, total, _ = get_stats()
-        print(f"  >>> SUCCESS: [{company} - {title}] LOGGED! Total: {total} / {TARGET_TOTAL} | Indeed Today: {today_cnt} / {MAX_INDEED_TODAY} <<<")
-        return True
+            vinfo = {}
+        if not isinstance(vinfo, dict):
+            vinfo = {}
 
-    print("  -> Confirmation receipt not detected.")
-    record_failed_job(url, jk)
-    return False
+        if vinfo.get('confirmed'):
+            if config.log_application(company, title, url, 98.0, "applied", "indeed_easy_applied", note="; ".join(guessed)[:500]):
+                _, today_cnt, total, _ = get_stats()
+                print(f"  >>> SUCCESS: [{company} - {title}] LOGGED! Total: {total} / {TARGET_TOTAL} | Indeed Today: {today_cnt} / {MAX_INDEED_TODAY} <<<")
+            return True
+
+        print("  -> Confirmation receipt not detected (not recorded).")
+        return False
+    finally:
+        if clicked_submit:
+            config.end_submit()
 
 
 def main():
@@ -391,7 +423,8 @@ def main():
     now_ts = time.time()
     active_queries = [q for q in QUERIES if now_ts - cooldowns.get(q, 0) > 900]
     if not active_queries:
-        active_queries = list(QUERIES)
+        print("All Indeed queries are cooling down; exiting.")
+        return
     active_queries.sort(key=lambda q: cooldowns.get(q, 0))
 
     for q in active_queries:

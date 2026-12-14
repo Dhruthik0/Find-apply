@@ -5,10 +5,27 @@ import re
 import requests
 import os
 import csv
+import html
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from experience_filter import is_valid_fresher_job, is_big_famous_company
+from experience_filter import is_valid_fresher_job, is_big_famous_company, match_score
 import config
+
+
+def _plain(text):
+    return re.sub(r'<[^>]+>', ' ', html.unescape(text or ''))
+
+
+def _scored(item, title, desc):
+    score, _, _ = match_score(title, desc)
+    item['score'] = score if score is not None else ''
+    item['track'] = config.resume_for(title)[0]
+    return item
+
+
+def _save_queue(path, jobs):
+    jobs.sort(key=lambda j: j.get('score') or 0, reverse=True)  # best resume match first
+    config.write_json_atomic(path, jobs)
 
 APPLIED_CSV = config.APPLIED_CSV
 ASHBY_QUEUE = '/tmp/vetted_ashby_today.json'
@@ -153,7 +170,10 @@ def fetch_ashby_board(comp, applied):
                 job_url = j.get('applyUrl') or j.get('jobUrl') or ''
                 jid = j.get('id', '')
                 desc = j.get('descriptionPlain', '')
-                loc = j.get('location', '')
+                loc = j.get('location', '') or ''
+                country = ((j.get('address') or {}).get('postalAddress') or {}).get('addressCountry') or ''
+                extra = ' '.join((x or {}).get('location', '') for x in j.get('secondaryLocations') or [])
+                loc_all = f"{loc} {country} {extra}"
                 pub = j.get('publishedAt', '')
 
                 if not title or not job_url:
@@ -169,18 +189,19 @@ def fetch_ashby_board(comp, applied):
                     url=job_url,
                     date_str=pub,
                     body_text=desc,
-                    company_name=comp
+                    company_name=comp,
+                    location=loc_all
                 )
 
                 if is_fresher:
                     print(f"  [ASHBY MATCH] [{comp}] {title} ({loc})")
-                    vetted.append({
+                    vetted.append(_scored({
                         'company': comp,
                         'title': title,
                         'url': job_url,
                         'id': jid,
                         'location': loc
-                    })
+                    }, title, desc))
     except Exception:
         pass
     return vetted
@@ -198,8 +219,7 @@ def harvest_ashby():
                 vetted_jobs.extend(res)
 
     print(f"Total Vetted Ashby Jobs Found: {len(vetted_jobs)}")
-    with open(ASHBY_QUEUE, 'w', encoding='utf-8') as f:
-        json.dump(vetted_jobs, f, indent=2)
+    _save_queue(ASHBY_QUEUE, vetted_jobs)
     return len(vetted_jobs)
 
 def fetch_greenhouse_board(comp, applied):
@@ -220,8 +240,9 @@ def fetch_greenhouse_board(comp, applied):
                 title = j.get('title', '')
                 job_url = j.get('absolute_url', '')
                 jid = str(j.get('id', ''))
-                desc = j.get('content', '')
-                loc = (j.get('location') or {}).get('name', '')
+                desc = _plain(j.get('content', ''))
+                loc = (j.get('location') or {}).get('name', '') or ''
+                offices = ' '.join(f"{o.get('name') or ''} {o.get('location') or ''}" for o in j.get('offices') or [])
                 pub = j.get('first_published') or j.get('updated_at') or ''
 
                 if not title or not job_url:
@@ -237,18 +258,19 @@ def fetch_greenhouse_board(comp, applied):
                     url=job_url,
                     date_str=pub,
                     body_text=desc,
-                    company_name=comp
+                    company_name=comp,
+                    location=f"{loc} {offices}"
                 )
 
                 if is_fresher:
                     print(f"  [GH MATCH] [{comp}] {title} ({loc})")
-                    vetted.append({
+                    vetted.append(_scored({
                         'company': comp,
                         'title': title,
                         'url': job_url,
                         'id': jid,
                         'location': loc
-                    })
+                    }, title, desc))
     except Exception:
         pass
     return vetted
@@ -266,8 +288,7 @@ def harvest_greenhouse():
                 vetted_jobs.extend(res)
 
     print(f"Total Vetted Greenhouse Jobs Found: {len(vetted_jobs)}")
-    with open(GH_QUEUE, 'w', encoding='utf-8') as f:
-        json.dump(vetted_jobs, f, indent=2)
+    _save_queue(GH_QUEUE, vetted_jobs)
     return len(vetted_jobs)
 
 def fetch_lever_board(comp, applied):
@@ -289,6 +310,8 @@ def fetch_lever_board(comp, applied):
             jid = str(j.get('id', ''))
             desc = j.get('descriptionPlain', '') or ''
             loc = (j.get('categories') or {}).get('location', '') or ''
+            all_locs = ' '.join((j.get('categories') or {}).get('allLocations') or [])
+            loc_all = f"{loc} {all_locs} {'india' if (j.get('country') or '').upper() == 'IN' else ''}"
             ca = j.get('createdAt')
             pub = datetime.fromtimestamp(ca / 1000.0, tz=timezone.utc).isoformat() if ca else ''
             if not title or not job_url:
@@ -302,18 +325,19 @@ def fetch_lever_board(comp, applied):
                 url=job_url,
                 date_str=pub,
                 body_text=desc,
-                company_name=comp
+                company_name=comp,
+                location=loc_all
             )
             if is_fresher:
                 print(f"  [LEVER MATCH] [{comp}] {title} ({loc})")
-                vetted.append({
+                vetted.append(_scored({
                     'company': comp,
                     'title': title,
                     'hosted_url': job_url,
                     'apply_url': apply_url,
                     'id': jid,
                     'location': loc
-                })
+                }, title, desc))
     except Exception:
         pass
     return vetted
@@ -329,8 +353,7 @@ def harvest_lever():
             if res:
                 vetted_jobs.extend(res)
     print(f"Total Vetted Lever Jobs Found: {len(vetted_jobs)}")
-    with open(LEVER_QUEUE, 'w', encoding='utf-8') as f:
-        json.dump(vetted_jobs, f, indent=2)
+    _save_queue(LEVER_QUEUE, vetted_jobs)
     return len(vetted_jobs)
 
 def fetch_workable_board(comp, applied):
@@ -355,24 +378,26 @@ def fetch_workable_board(comp, applied):
             comp_title = f"{comp.lower()}--{title.lower()}"
             if job_url.rstrip('/') in applied or job_url in applied or sc.upper() in applied or comp_title in applied:
                 continue
+            loc_all = ' '.join(str(j.get(k) or '') for k in ('city', 'state', 'country'))
             is_fresher, _ = is_valid_fresher_job(
                 title=title,
                 exp_str=j.get('experience') or "",
                 url=job_url,
                 date_str=pub,
                 body_text="",
-                company_name=comp
+                company_name=comp,
+                location=loc_all
             )
             if is_fresher:
                 loc = j.get('country') or j.get('city') or ('Remote' if j.get('telecommuting') else '')
                 print(f"  [WORKABLE MATCH] [{comp}] {title} ({loc})")
-                vetted.append({
+                vetted.append(_scored({
                     'company': comp,
                     'title': title,
                     'url': job_url,
                     'shortcode': sc,
                     'location': loc
-                })
+                }, title, ""))
     except Exception:
         pass
     return vetted
@@ -395,8 +420,7 @@ def harvest_workable():
                 vetted_jobs.extend(res)
     print(f"Total Vetted Workable Jobs Found: {len(vetted_jobs)}")
     if vetted_jobs or rate_limited < 15 or not os.path.exists(WORKABLE_QUEUE):
-        with open(WORKABLE_QUEUE, 'w', encoding='utf-8') as f:
-            json.dump(vetted_jobs, f, indent=2)
+        _save_queue(WORKABLE_QUEUE, vetted_jobs)
     else:
         print("  [Workable] Rate-limited with 0 new results; preserving previous Workable queue.")
     return len(vetted_jobs)
