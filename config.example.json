@@ -56,7 +56,10 @@
     "willing_to_relocate": true,
     "how_heard": "Company careers page",
     "fallback_text": "Yes. I am comfortable with this and keen to contribute; happy to discuss details in an interview.",
-    "prefer_cgpa": false
+    "prefer_cgpa": false,
+    "race": [],
+    "religion": "",
+    "nationality": ""
   },
   "automation": {
     "target_total": 3000,

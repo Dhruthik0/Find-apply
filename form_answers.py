@@ -81,7 +81,7 @@ var __JA = (function (C, SKILLS, TERMS) {
     const opts = (options || []).map(o => String(o || '').trim()).filter(o => o && !/^(select|choose|please select|--)/i.test(o));
     const fact = factAnswer(question, options, kind);
     if (fact !== undefined || !q) return fact === undefined ? null : fact;
-    if (/race|ethnic|hispanic|latino|veteran|disabilit|sexual orientation|transgender|lgbt|pronoun|gender|\bsex\b/.test(q)) return null;
+    if (/\brace\b|ethnic|hispanic|latino|religion|veteran|disabilit|sexual orientation|transgender|lgbt|pronoun|gender|\bsex\b/.test(q)) return null;
     const v = favorable(q, opts, kind);
     if (v !== null) guessed.push(q.slice(0, 80) + ' => ' + v);
     return v;
@@ -96,20 +96,30 @@ var __JA = (function (C, SKILLS, TERMS) {
     const text = v => opts.length ? null : val(v);
     if (!q) return undefined;
 
-    // EEO / demographics: decline when possible
-    if (has('race', 'ethnic', 'hispanic', 'latino', 'veteran', 'disabilit', 'sexual orientation', 'transgender', 'lgbt', 'pronoun')) return decline();
-    if ((has('gender') || /\bsex\b/.test(q)) && !has('sexual')) {
-      const d = decline(); if (d) return d;
-      if (!val(C.gender)) return null;
-      return opts.length ? pick(opts, new RegExp('^' + esc(C.gender) + '\\b', 'i')) : C.gender;
+    // Demographics: your configured value when set (race list, religion, gender), otherwise decline
+    const races = C.race || [];
+    if (has('hispanic', 'latino')) return races.length ? (pick(opts, /not hispanic|non-hispanic/i) || yn(opts, false)) : decline();
+    if (/\brace\b|ethnic/.test(q)) {
+      if (!races.length) return decline();
+      if (!opts.length) return races[0];
+      for (const r of races) { const o = pick(opts, new RegExp(esc(r), 'i')); if (o) return o; }
+      return decline();
     }
+    if (has('religion', 'faith')) return val(C.religion) ? (opts.length ? (pick(opts, new RegExp(esc(C.religion), 'i')) || decline()) : C.religion) : decline();
+    if (has('veteran', 'disabilit', 'sexual orientation', 'transgender', 'lgbt', 'pronoun')) return decline();
+    if ((has('gender') || /\bsex\b/.test(q)) && !has('sexual')) {
+      if (!val(C.gender)) return decline();
+      return opts.length ? (pick(opts, new RegExp('^' + esc(C.gender) + '\\b', 'i')) || decline()) : C.gender;
+    }
+    if (has('nationality')) return opts.length ? pick(opts, new RegExp(esc(C.nationality || C.country), 'i')) : val(C.nationality || C.country);
 
     // Work authorization / sponsorship, by the country the question names
     const foreign = FOREIGN.test(q) && !AUTH.some(c => q.includes(c));
     if (has('sponsor', 'visa')) return yn(opts, foreign);
     if (has('authorized to work', 'authorised to work', 'eligible to work', 'right to work', 'legally authorized',
             'legally authorised', 'work authorization', 'work authorisation', 'work permit')) return yn(opts, !foreign);
-    if (has('citizen')) return yesNoQ ? yn(opts, AUTH.some(c => q.includes(c)) || has('indian')) : text(C.country);
+    if (has('citizen')) return yesNoQ ? yn(opts, AUTH.some(c => q.includes(c)) || has('indian'))
+                                      : (opts.length ? pick(opts, new RegExp(esc(C.country), 'i')) : val(C.country));
 
     // Experience
     if (has('year', 'yrs') && has('experience', 'exp ', 'worked with', 'working with', 'hands-on')) {

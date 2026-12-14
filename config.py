@@ -71,7 +71,10 @@ DEFAULT_CONFIG = {
         "notice_period_text": "Immediate",
         "referral_source": "LinkedIn",
         "gender_preference": "decline",
-        "gender": "",  # used only when a required gender field has no "decline" option; blank = skip the job
+        "gender": "",        # blank = pick "decline" on gender questions
+        "race": [],          # options to look for, in order, e.g. ["Asian Indian", "South Asian", "Asian"]; empty = decline
+        "religion": "",      # empty = decline
+        "nationality": "",   # defaults to country
         "current_ctc_monthly_inr": "0",
         "work_authorized_countries": ["india"],
         "willing_to_relocate": True,

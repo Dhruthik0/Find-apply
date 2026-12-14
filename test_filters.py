@@ -57,7 +57,7 @@ assert E("Order #55821 shipped to 560001") is None
 assert E("Security code: 2025") is None  # looks like a year
 # Form answers (JS) -- needs node; skipped if node isn't installed
 import json, shutil, subprocess
-config.CANDIDATE.update({"prefer_cgpa": True, "cgpa": "8.5", "percentage": "80", "gender": "Male", "city": "Bengaluru", "country": "India", "experience_years": "1"})
+config.CANDIDATE.update({"expected_ctc_inr": "800000", "expected_ctc_lpa": "8", "notice_period_days": "0", "notice_period_text": "Immediate", "graduation_end_month": "08", "major": "Computer Science & Engineering", "race": ["East Asian", "Asian"], "religion": "Sikh", "nationality": "Indian", "prefer_cgpa": True, "cgpa": "8.5", "percentage": "80", "gender": "Male", "city": "Bengaluru", "country": "India", "experience_years": "1"})
 import importlib, form_answers
 importlib.reload(form_answers)
 cases = [
@@ -65,7 +65,13 @@ cases = [
     ("Will you now or in the future require visa sponsorship to work in the US?", ["Yes", "No"], "Yes"),
     ("Are you authorized to work in India?", ["Yes", "No"], "Yes"),
     ("Do you require sponsorship?", ["Yes", "No"], "No"),
-    ("Gender", ["Male", "Female", "Decline to self-identify"], "Decline to self-identify"),
+    ("Gender", ["Female", "Male", "Decline to self-identify"], "Male"),
+    ("Race", ["White", "Asian (Not Hispanic or Latino)", "East Asian", "Decline"], "East Asian"),
+    ("Ethnicity", ["White", "Asian", "Decline"], "Asian"),
+    ("Are you Hispanic or Latino?", ["Yes", "No", "Decline"], "No"),
+    ("Religion", ["Christian", "Sikh", "Muslim", "Prefer not to say"], "Sikh"),
+    ("Nationality", ["American", "Indian"], "Indian"),
+    ("Do you have experience with distributed tracing?", ["Yes", "No"], "Yes"),
     ("Gender", ["Female", "Male"], "Male"),
     ("How many years of experience do you have with Kubernetes?", [], "0"),
     ("How many years of experience do you have with Python?", [], "1"),
