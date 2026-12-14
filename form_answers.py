@@ -149,7 +149,11 @@ var __JA = (function (C, SKILLS, TERMS) {
     if (has('cgpa', 'gpa', 'cpi')) return num(C.cgpa);
     if (has('12th', 'xii', 'class 12', 'puc', 'higher secondary', 'intermediate')) return num(C.percentage_12);
     if (has('10th', 'class 10', 'sslc', 'matriculation', 'secondary school')) return num(C.percentage_10);
-    if (has('percentage', 'percent', 'marks', 'aggregate')) return num(C.percentage);
+    if (has('percentage', 'percent', 'marks', 'aggregate')) {
+      // degree score: with prefer_cgpa, a typed answer is the CGPA; range options still need a percentage
+      if (C.prefer_cgpa && !opts.length && val(C.cgpa)) return val(C.cgpa);
+      return num(C.percentage);
+    }
     if (has('graduation year', 'year of graduation', 'passing year', 'year of passing', 'passout', 'pass out', 'batch', 'graduating')) return opts.length ? pick(opts, new RegExp(esc(C.graduation_year))) : val(C.graduation_year);
     if (has('bachelor', 'degree') && yesNoQ) return yn(opts, true);
     const orOther = re => pick(opts, re) || pick(opts, /^other/i);

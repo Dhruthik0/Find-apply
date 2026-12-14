@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
         "graduation_date": "08/01/2026",
         "cgpa": "8.5",
         "percentage": "85",
+        "prefer_cgpa": False,  # answer degree percentage/marks fields with the CGPA instead
         "percentage_12": "",
         "percentage_10": "",
         "experience_years": "1",
