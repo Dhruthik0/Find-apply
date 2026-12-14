@@ -57,7 +57,7 @@ assert E("Order #55821 shipped to 560001") is None
 assert E("Security code: 2025") is None  # looks like a year
 # Form answers (JS) -- needs node; skipped if node isn't installed
 import json, shutil, subprocess
-config.CANDIDATE.update({"prefer_cgpa": True, "cgpa": "9.02", "percentage": "82.7", "gender": "Male", "city": "Bengaluru", "country": "India", "experience_years": "1"})
+config.CANDIDATE.update({"prefer_cgpa": True, "cgpa": "8.5", "percentage": "80", "gender": "Male", "city": "Bengaluru", "country": "India", "experience_years": "1"})
 import importlib, form_answers
 importlib.reload(form_answers)
 cases = [
@@ -86,7 +86,7 @@ cases = [
     ("Expected CTC (in lacs)", [], "8"),
     ("Which of these have you used?", ["Kubernetes", "Python", "Go"], "Python"),
     ("12th percentage", ["Below 60%", "60-75%", "75-90%", "Above 90%"], "75-90%"),
-    ("Graduation percentage", [], "9.02"),
+    ("Graduation percentage", [], "8.5"),
     ("Aggregate marks in B.Tech", ["60-75%", "75-90%"], "75-90%"),
     ("Graduation month", ["January", "July", "August"], "August"),
     ("Field of study", ["Mechanical", "Computer Science", "Other"], "Computer Science"),
