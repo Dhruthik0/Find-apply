@@ -1,0 +1,42 @@
+# Ignore everything by default so personal data, CSV logs, resumes, and legacy one-off scripts are never committed
+*
+
+# Tracked directories
+!.agents/
+!.agents/**
+
+# Core config, templates, docs, and startup board list
+!.gitignore
+!README.md
+!requirements.txt
+!config.py
+!config.example.json
+!profile.example.md
+!extra_startup_boards.json
+
+# Core orchestration and shared helpers
+!orchestrator_to_3000.py
+!watchdog_1hr.py
+!chrome_tab_manager.py
+!experience_filter.py
+!otp_helper.py
+!harvest_ashby_and_greenhouse.py
+
+# Active platform runners
+!run_wellfound_today.py
+!run_ashby_today.py
+!apply_vetted_greenhouse.py
+!lever_batch16_runner.py
+!run_workable_today.py
+!unstop_perfect_harvester.py
+!run_internshala_today.py
+!run_foundit_today.py
+!run_naukri_today.py
+!linkedin_fast_batch15.py
+!run_cutshort_today.py
+!run_indeed_today.py
+
+# Always ignore OS/Python junk even inside tracked directories
+.DS_Store
+__pycache__/
+*.pyc

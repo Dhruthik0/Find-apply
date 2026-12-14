@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "jobspy": {
+      "command": "/opt/homebrew/bin/uvx",
+      "args": [
+        "jobspy-mcp"
+      ]
+    }
+  }
+}
